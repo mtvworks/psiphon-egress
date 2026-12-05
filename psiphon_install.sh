@@ -80,6 +80,11 @@ TG_LANG=en; TG_LANG_SET=0
 # The token may come from the environment instead of --tg-token, so it stays out of
 # `ps` and the shell history: VPSPSI_TG_TOKEN=... bash psiphon_install.sh --tg-chat ...
 if [ -n "${VPSPSI_TG_TOKEN+x}" ]; then TG_TOKEN="$VPSPSI_TG_TOKEN"; TG_TOKEN_SET=1; fi
+# Services the exit is for, checked by the watchdog through the tunnel on every check; a
+# refusal (403/451) rotates at once. Unset means: keep the stored list, else this
+# default. '' turns the check off.
+PROBE_URLS_DEFAULT="https://gemini.google.com/app"
+PROBE_URLS=""; PROBE_URLS_SET=0
 # Where Google withholds service, plus CN, which blocks Google itself. Checked first
 # and in every mode; a false positive costs one rotation.
 DENY_REGIONS_DEFAULT="RU BY IR SY CU KP CN VE"
@@ -176,6 +181,11 @@ psiphon_install.sh $VERSION [options]
   --tg-thread ID       forum topic inside that chat (message_thread_id)
   --tg-lang en|ru      language of the alert texts, default en. The watchdog log and the
                        metrics stay in English either way. Remembered across reinstalls
+  --probe-urls 'URL…'  services the exit is for, space separated, fetched through the
+                       tunnel on every check: a 403 or 451 from any of them rotates at
+                       once. Default https://gemini.google.com/app, '' turns it off.
+                       Nothing else is judged — a timeout or a 5xx says nothing about
+                       the exit. Remembered across reinstalls
   --no-watchdog        skip the watchdog
 U
 }
@@ -217,6 +227,7 @@ while [ $# -gt 0 ]; do
     --tg-chat)       TG_CHAT="${2:-}";  TG_CHAT_SET=1;  shift 2 ;;
     --tg-thread)     TG_THREAD="${2:-}"; TG_THREAD_SET=1; shift 2 ;;
     --tg-lang)       TG_LANG="${2:-}";   TG_LANG_SET=1;   shift 2 ;;
+    --probe-urls)    PROBE_URLS="${2:-}"; PROBE_URLS_SET=1; shift 2 ;;
     --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
     --pids-limit)    PIDS_LIMIT="${2:?}"; PIDS_LIMIT_SET=1; shift 2 ;;
     --no-watchdog)   WATCHDOG=0;             shift   ;;
@@ -304,6 +315,19 @@ check_alerts() {
   if [ -n "$TG_CHAT" ]  && [ -z "$TG_TOKEN" ]; then die "--tg-chat: give --tg-token too"; fi
 }
 check_alerts
+# Normalised to single spaces, then each URL held to plain https:// characters: the list
+# is written single-quoted into a file root sources, and the watchdog hands every entry
+# to curl.
+PROBE_URLS="$(printf '%s' "$PROBE_URLS" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+check_probes() {
+  local -a urls; local u
+  read -r -a urls <<< "$PROBE_URLS"
+  for u in "${urls[@]}"; do
+    printf '%s\n' "$u" | grep -qxE 'https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=&%+-]*)?' \
+      || die "--probe-urls: '$u' is not a plain https:// URL (letters, digits and ._~/?=&%+- only)"
+  done
+}
+check_probes
 
 # A moving tag is a deliberate choice and is taken, but it is the one thing here that can
 # change the code under you; say so once.
@@ -466,7 +490,14 @@ if [ -r "$ENVF" ]; then
   if [ "$TG_LANG_SET" = 0 ]; then
     V="$(sed -n 's/^TG_LANG=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_LANG="$V"
   fi
+  # A list stored by hand (an extra service that started refusing) must survive a
+  # reinstall; '' stored on purpose stays '' and is not replaced by the default.
+  if [ "$PROBE_URLS_SET" = 0 ] && grep -q '^PROBE_URLS=' "$ENVF"; then
+    PROBE_URLS="$(sed -n 's/^PROBE_URLS=//p' "$ENVF" | head -1 | tr -d "'")"
+    PROBE_URLS_SET=1
+  fi
 fi
+[ "$PROBE_URLS_SET" = 1 ] || PROBE_URLS="$PROBE_URLS_DEFAULT"
 # Restored values are sourced too: check them again before they reach docker or curl.
 check_limits
 check_alerts
@@ -741,6 +772,10 @@ TG_TOKEN='$TG_TOKEN'
 TG_CHAT='$TG_CHAT'
 TG_THREAD='$TG_THREAD'
 TG_LANG=$TG_LANG
+# Services the exit is for, fetched through the tunnel on every check. A 403 or 451 from
+# any of them rotates at once: Google refuses single Psiphon exits per service while the
+# other checks read green. '' turns it off. Space separated; quoted because it is sourced.
+PROBE_URLS='$PROBE_URLS'
 # FAIL_THRESHOLD slow checks in a row rotate a slow tunnel; a dead or stalled tunnel,
 # a country failure and a Gemini refusal rotate at once. In a row, not within a window:
 # at the floor a degraded tunnel fails every check, while a passing check between two
@@ -1363,6 +1398,30 @@ case "$reason" in
   socks-dead*|stalled-tunnel*|denied-country*|country-mismatch*) decisive=1 ;;
 esac
 
+# The services the exit is for (PROBE_URLS): a tunnel can be alive, fast and in an
+# accepted country and still be useless — Google refuses single Psiphon exits per
+# service. Only a refusal is judged: a 403 or 451 is the target turning this address
+# away, which a new exit fixes; a timeout, a 5xx or a redirect says nothing about the
+# exit, and a dead tunnel is caught above. --max-filesize ends a healthy fetch after
+# 64 KB — curl exits 63 with the status already known — so a check does not pull a whole
+# app shell through the tunnel. Read into an array, not word-split, so a '?' in a URL is
+# never taken for a glob.
+refused=""
+if [ "$alive" = 1 ]; then
+  read -r -a probe_urls <<< "${PROBE_URLS:-}"
+  for u in "${probe_urls[@]}"; do
+    pc="$(curl -s -o /dev/null --max-time 20 --max-filesize 65536 "${S[@]}" \
+          -H 'Accept-Language: en-US' -w '%{http_code}' "$u" 2>/dev/null)"
+    case "$pc" in
+      403|451) h="${u#*://}"; refused="${refused:+$refused, }${h%%/*} $pc" ;;
+    esac
+  done
+  if [ -n "$refused" ]; then
+    decisive=1
+    reason="${reason:+$reason; also }refused-by-target ($refused through this exit)"
+  fi
+fi
+
 # YouTube's captcha, with IMPERSONATE_YOUTUBE=1, is asked at every check, before Gemini.
 # A tunnel already failing decisively is rotated anyway, so it is not asked.
 if [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ] && [ "$alive" = 1 ] && [ "$decisive" = 0 ]; then
@@ -1524,6 +1583,18 @@ status() {
   if [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ]; then
     echo -n "youtube   : "; /usr/local/sbin/@P@-youtube-check || true
   fi
+  # The same URLs the watchdog fetches through this exit, so status never disagrees with
+  # what the watchdog will judge: a 403 or 451 is a refusal and rotates at once.
+  local -a tu; local u tc
+  read -r -a tu <<< "${PROBE_URLS:-}"
+  for u in "${tu[@]}"; do
+    tc="$(curl -s -o /dev/null --max-time 20 --max-filesize 65536 "${S[@]}" \
+          -H 'Accept-Language: en-US' -w '%{http_code}' "$u" 2>/dev/null)"
+    case "${tc:-000}" in
+      403|451) echo "target    : ${u#*://} -> $tc   (refused — the watchdog rotates)" ;;
+      *)       echo "target    : ${u#*://} -> ${tc:-000}" ;;
+    esac
+  done
   echo -n "gemini    : "; /usr/local/sbin/@P@-gemini-check || true
 }
 
