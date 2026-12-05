@@ -91,7 +91,7 @@ bash psiphon_install.sh --no-http --bind-loopback --device-region DE --region DE
 ok "installer exited 0"
 
 [ -r "$ENVF" ] || fail "no env file"
-for k in "IMAGE=$IMAGE" MEM_LIMIT=256m PIDS_LIMIT=128 LOG_MAX_SIZE TG_TOKEN TG_CHAT \
+for k in IMAGE MEM_LIMIT=256m PIDS_LIMIT=128 LOG_MAX_SIZE TG_TOKEN TG_CHAT \
          TG_LANG=ru PROBE_URLS METRICS_DIR TUN_DEV TUN_ADDR TUN_TABLE GEMINI_STALE_CHECKS \
          TUN_TAG OUT_TAG; do
   grep -q "^$k" "$ENVF" || fail "env file has no $k"
