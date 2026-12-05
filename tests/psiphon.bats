@@ -132,6 +132,25 @@ load helpers
   [[ "$output" == *'--interface "${TUN_ADDR'* ]]
 }
 
+# --------------------------------------------------------------------- CLI --
+
+@test "the CLI prints both outbounds with the tags it was given" {
+  heredoc CLI > "$BATS_TEST_TMPDIR/cli.sh"
+  run env BIND=172.17.0.1 SOCKS_PORT=1080 bash "$BATS_TEST_TMPDIR/cli.sh" routing
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"tag": "psiphon-out"'* ]] || fail "no SOCKS outbound"
+  [[ "$output" == *'"tag": "psiphon-tun"'* ]] || fail "no packet-path outbound"
+  [[ "$output" == *'"port": 1080'* ]] || fail "the SOCKS port is missing"
+}
+
+@test "the CLI usage names every command it implements" {
+  heredoc CLI > "$BATS_TEST_TMPDIR/cli.sh"
+  run bash "$BATS_TEST_TMPDIR/cli.sh" bogus
+  for c in status verify routing rotate region pool update-image gemini notify-test speed logs watchdog uninstall; do
+    [[ "$output" == *"$c"* ]] || fail "$c missing from usage"
+  done
+}
+
 # ------------------------------------------------------------------- image --
 
 @test "img_* split repo, tag and digest, and keep a registry port out of the tag" {

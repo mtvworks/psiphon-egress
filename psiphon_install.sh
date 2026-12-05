@@ -789,6 +789,8 @@ CONF_DIR=$CONF_DIR
 TUN_DEV=$TUN_DEV
 TUN_ADDR=$TUN_ADDR
 TUN_TABLE=$TUN_TABLE
+TUN_TAG=$TUN_TAG
+OUT_TAG=$OUT_TAG
 # Optional Telegram alerts; empty = off, and both halves are required. The token is the
 # bot's, so this file is chmod 0600 below. The watchdog sends alerts directly, never
 # through the tunnel: an alert about a dead tunnel must not depend on it.
@@ -1651,7 +1653,11 @@ PUBLISH_HTTP="${PUBLISH_HTTP:-1}"
 CONF_DIR="${CONF_DIR:-/opt/@P@/config}"
 BIND="${BIND:-127.0.0.1}"
 TUN_DEV="${TUN_DEV:-@P@}"
+TUN_ADDR="${TUN_ADDR:-10.9.1.2}"
 TUN_TABLE="${TUN_TABLE:-}"
+# The tags `routing` prints: the same ones the installer gives the outbounds.
+TUN_TAG="${TUN_TAG:-psiphon-tun}"
+OUT_TAG="${OUT_TAG:-psiphon-out}"
 S=(--socks5-hostname "${BIND}:${SOCKS_PORT}")
 
 # Same sender as the watchdog's, and the same rule: the token goes through curl's config
@@ -2072,7 +2078,7 @@ R
     # just switched to.
     [ -n "$(img_digest "$old")" ] && rm_image "$old" && echo "removed   : $(img_canon "$old")"
     status ;;
-  *) echo "usage: @P@ {status|verify|routing|rotate|region <CC>|pool '<CC CC …>'|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
+  *) echo "usage: @P@ {status|verify|routing|rotate|region <CC>|pool '<CC CC …>'|update-image [--check] [REF]|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
 esac
 CLI
 chmod 755 "/usr/local/sbin/$P"
