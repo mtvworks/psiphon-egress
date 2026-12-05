@@ -632,8 +632,12 @@ ci_fetch() {
   fi
   mkdir "$tmp/x"
   # The checks need the binary and one curl_chromeN wrapper, the newest of which they run.
-  if ! tar -xzf "$tmp/$asset" -C "$tmp/x" || ! "$tmp/x/curl-impersonate" --version >/dev/null 2>&1 ||
-     [ -z "$(ls "$tmp/x" | grep -E '^curl_chrome[0-9]+$' | head -1)" ]; then
+  if ! tar -xzf "$tmp/$asset" -C "$tmp/x" || ! "$tmp/x/curl-impersonate" --version >/dev/null 2>&1; then
+    rm -rf "$tmp"; echo "$asset holds no working curl-impersonate with a Chrome profile"; return 1
+  fi
+  acc=""
+  for f in "$tmp/x"/curl_chrome*; do [ -e "$f" ] && { acc="${f##*/}"; break; }; done
+  if [ -z "$acc" ]; then
     rm -rf "$tmp"; echo "$asset holds no working curl-impersonate with a Chrome profile"; return 1
   fi
   printf '%s\n' "$tag" > "$tmp/x/VERSION"
@@ -998,6 +1002,7 @@ put "/usr/local/sbin/$P-advance-region" <<'ADV'
 # psiphon.config on every start.
 set -uo pipefail
 ENVF=/etc/default/@P@
+# shellcheck source=/dev/null
 [ -r "$ENVF" ] && . "$ENVF"
 [ -n "${REGION_POOL:-}" ] || exit 0
 
@@ -1326,7 +1331,9 @@ tg_reason_ru() {
 # nothing, and its unit fails until the installer is run again.
 if [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ] || [ "${IMPERSONATE_GEMINI:-0}" = 1 ]; then
   ci=/opt/@P@/curl-impersonate
-  if [ ! -x "$ci/curl-impersonate" ] || ! ls "$ci" 2>/dev/null | grep -qE '^curl_chrome[0-9]+$'; then
+  acc=""
+  for f in "$ci"/curl_chrome*; do [ -e "$f" ] && { acc="${f##*/}"; break; }; done
+  if [ ! -x "$ci/curl-impersonate" ] || [ -z "$acc" ]; then
     log "ERROR: impersonation is on, but no curl-impersonate build is in $ci — the watchdog does nothing until the installer is run again"
     echo "ERROR: no curl-impersonate build in $ci — re-run the installer" >&2
     exit 1
@@ -1365,6 +1372,7 @@ log_tunnels() {
 
 fails=0; tunnel=""
 gem_streak=0; gem_stale_seen=0
+# shellcheck source=/dev/null
 [ -r "$STATE" ] && . "$STATE"
 # The state file is sourced: hold each value to the form this script writes, or start over.
 [[ "${fails:-0}" =~ ^[0-9]{1,6}$ ]] || fails=0
@@ -1798,7 +1806,7 @@ case "${1:-status}" in
     curl -s -o /dev/null --max-time 300 "${S[@]}" -w '%{speed_download}\n' "$U" | awk '{printf "%.1f Mbit/s\n", $1*8/1e6}'
     echo -n "4x parallel : "
     rm -f /tmp/@P@.speed; t0=$(date +%s.%N)
-    for i in 1 2 3 4; do curl -s -o /dev/null --max-time 300 "${S[@]}" -w '%{size_download}\n' "$U" >> /tmp/@P@.speed & done
+    for _ in 1 2 3 4; do curl -s -o /dev/null --max-time 300 "${S[@]}" -w '%{size_download}\n' "$U" >> /tmp/@P@.speed & done
     wait; t1=$(date +%s.%N)
     awk -v a="$t0" -v b="$t1" '{s+=$1} END{printf "%.1f Mbit/s aggregate\n", s*8/(b-a)/1e6}' /tmp/@P@.speed ;;
   logs)     docker logs --tail "${2:-50}" "$NAME" ;;
@@ -2123,7 +2131,7 @@ say "waiting for the tunnel"
 # Watch the unit, not just the log: with Restart=always a container that cannot start
 # loops as "activating", and waiting on the log alone ends in a silent exit 0.
 TUNNEL_UP=0
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   systemctl is-active --quiet $P.service || break
   docker logs "$NAME" 2>&1 | grep -q '"noticeType":"Tunnels"' && { TUNNEL_UP=1; break; }
   sleep 2
