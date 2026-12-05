@@ -56,6 +56,7 @@ teardown_root() { [ -n "${ROOT:-}" ] && rm -rf "$ROOT"; }
 
 write_env() {
   cat > "$ROOT/etc/default/vps-psiphon" <<EOF
+IMAGE=swarupsengupta2007/psiphon:latest@sha256:${IMAGE_DIGEST:-aaaa}
 NAME=vps-psiphon
 BIND=127.0.0.1
 SOCKS_PORT=1080
