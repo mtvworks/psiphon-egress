@@ -123,9 +123,21 @@ grep -q 'vps-psiphon' "$WORK/install.log" || fail "the installer printed no outb
 grep -q '"tag": "psiphon-tun"' "$WORK/install.log" || fail "no packet-path outbound printed"
 ok "both outbounds are printed"
 
-echo "== a reinstall, over an env written before 1.5"
+echo "== an env written before 1.5, with impersonation on and no build"
 sed -i '/^IMPERSONATE_GEMINI=/d' "$ENVF"
 printf "IMPERSONATE=1\n" >> "$ENVF"
+if bash psiphon_install.sh --no-http --bind-loopback > "$WORK/nobuild.log" 2>&1; then
+  fail "an install with impersonation on and no curl-impersonate build was accepted"
+fi
+grep -qi 'curl-impersonate' "$WORK/nobuild.log" || fail "no word about the missing build"
+ok "impersonation without its build is refused, not silently degraded"
+
+echo "== a reinstall, over the same env once the build is there"
+mkdir -p /opt/$P/curl-impersonate
+printf '#!/bin/sh\nexit 0\n' > /opt/$P/curl-impersonate/curl-impersonate
+printf '#!/bin/sh\nexit 0\n' > /opt/$P/curl-impersonate/curl_chrome120
+printf 'v2.3.2\n' > /opt/$P/curl-impersonate/VERSION
+chmod +x /opt/$P/curl-impersonate/curl-impersonate /opt/$P/curl-impersonate/curl_chrome120
 bash psiphon_install.sh --no-http --bind-loopback > "$WORK/reinstall.log" 2>&1 \
   || { cat "$WORK/reinstall.log"; fail "the reinstall exited non-zero"; }
 grep -q '^IMPERSONATE_GEMINI=1' "$ENVF" || fail "IMPERSONATE=1 was not migrated"
