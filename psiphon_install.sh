@@ -1315,6 +1315,7 @@ tg_reason_ru() {
       stalled-tunnel*)   printf 'SOCKS-прокси отвечает, но HTTP-ответа нет за 25 с' ;;
       denied-country*)   printf 'Google определил регион %s: он запрещён в настройках' "${country%% *}" ;;
       country-mismatch*) printf 'регион по данным Google: %s' "${country%%,*}" ;;
+      refused-by-target*) printf 'сайт отказал в доступе через этот IP (%s)' "${reason#refused-by-target (}" ;;
       gemini-refused*)   printf 'Gemini отказал в доступе (код 1060)' ;;
       gemini-captcha*)   printf 'Google отправил браузер на капчу (/sorry), проверка Gemini' ;;
       gemini-denied*)    printf 'за капчей Google Search помещает выход в запрещённую страну' ;;
