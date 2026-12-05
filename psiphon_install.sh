@@ -324,9 +324,15 @@ check_alerts() {
 }
 check_alerts
 # Normalised to single spaces, then each URL held to plain https:// characters: the list
-# is written single-quoted into a file root sources, and the watchdog hands every entry
-# to curl.
-PROBE_URLS="$(printf '%s' "$PROBE_URLS" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+# is written single-quoted into a file root sources, and the watchdog hands every entry to
+# curl. Backslashes are dropped rather than refused: an older installer wrote the list
+# unquoted as "a\ b\ c", and that form is still in the env files of nodes installed then.
+# A URL never contains one, so dropping them repairs such a file instead of stopping an
+# install over it.
+normalise_probes() {
+  PROBE_URLS="$(printf '%s' "$PROBE_URLS" | tr -d '\\' \
+                | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+}
 check_probes() {
   local -a urls; local u
   read -r -a urls <<< "$PROBE_URLS"
@@ -335,6 +341,7 @@ check_probes() {
       || die "--probe-urls: '$u' is not a plain https:// URL (letters, digits and ._~/?=&%+- only)"
   done
 }
+normalise_probes
 check_probes
 [ -z "$METRICS_DIR" ] || printf '%s\n' "$METRICS_DIR" | grep -qxE '/[A-Za-z0-9._/-]*' \
   || die "--metrics-dir: expected an absolute path"

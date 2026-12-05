@@ -213,6 +213,14 @@ load helpers
   [[ "$output" == *GEMINI_STALE_CHECKS=* ]]
 }
 
+@test "a backslash-escaped probe list is normalised, not refused" {
+  eval "$(installer_fn normalise_probes)"
+  PROBE_URLS='https://gemini.google.com/app\ https://notebook.google.com/'
+  normalise_probes
+  [ "$PROBE_URLS" = 'https://gemini.google.com/app https://notebook.google.com/' ] \
+    || fail "got: $PROBE_URLS"
+}
+
 @test "an env written before 1.5 is migrated to the Gemini switch" {
   run grep -F "sed -n 's/^IMPERSONATE=//p'" "$INSTALLER"
   [ "$status" -eq 0 ]
