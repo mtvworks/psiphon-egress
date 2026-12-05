@@ -70,6 +70,16 @@ REGION_POOL=""; REGION_POOL_SET=0
 DEVICE_REGION="${DEVICE_REGION:-}"
 WATCHDOG=1
 PUBLISH_HTTP=1
+# Optional Telegram alerts from the watchdog: every rotation with its reason, and a
+# rotation that did not bring the tunnel back. Both empty = off. Kept across reinstalls
+# unless given again; '' turns them off.
+TG_TOKEN=""; TG_TOKEN_SET=0; TG_CHAT=""; TG_CHAT_SET=0
+# Optional forum topic (message_thread_id) inside TG_CHAT; empty = the chat itself.
+TG_THREAD=""; TG_THREAD_SET=0
+TG_LANG=en; TG_LANG_SET=0
+# The token may come from the environment instead of --tg-token, so it stays out of
+# `ps` and the shell history: VPSPSI_TG_TOKEN=... bash psiphon_install.sh --tg-chat ...
+if [ -n "${VPSPSI_TG_TOKEN+x}" ]; then TG_TOKEN="$VPSPSI_TG_TOKEN"; TG_TOKEN_SET=1; fi
 # Where Google withholds service, plus CN, which blocks Google itself. Checked first
 # and in every mode; a false positive costs one rotation.
 DENY_REGIONS_DEFAULT="RU BY IR SY CU KP CN VE"
@@ -157,6 +167,15 @@ psiphon_install.sh $VERSION [options]
                        psiphon. Remembered across reinstalls
   --pids-limit N       process ceiling inside the container, default 256. Remembered
                        across reinstalls
+  --tg-token TOKEN     Telegram bot token. The watchdog then alerts on every rotation
+                       (reason, old -> new exit), and when a rotation did not bring the
+                       tunnel back. Prefer VPSPSI_TG_TOKEN in the environment: a token
+                       passed on a command line is visible in `ps`. Kept in
+                       /etc/default/vps-psiphon (mode 0600). Remembered across reinstalls
+  --tg-chat ID         chat id (or @channel) the alerts go to
+  --tg-thread ID       forum topic inside that chat (message_thread_id)
+  --tg-lang en|ru      language of the alert texts, default en. The watchdog log and the
+                       metrics stay in English either way. Remembered across reinstalls
   --no-watchdog        skip the watchdog
 U
 }
@@ -194,6 +213,10 @@ while [ $# -gt 0 ]; do
     --bind)          BIND="${2:?}";          shift 2 ;;
     --bind-loopback) BIND=127.0.0.1;         shift   ;;
     --image)         IMAGE="${2:?}"; IMAGE_SET=1; shift 2 ;;
+    --tg-token)      TG_TOKEN="${2:-}"; TG_TOKEN_SET=1; shift 2 ;;
+    --tg-chat)       TG_CHAT="${2:-}";  TG_CHAT_SET=1;  shift 2 ;;
+    --tg-thread)     TG_THREAD="${2:-}"; TG_THREAD_SET=1; shift 2 ;;
+    --tg-lang)       TG_LANG="${2:-}";   TG_LANG_SET=1;   shift 2 ;;
     --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
     --pids-limit)    PIDS_LIMIT="${2:?}"; PIDS_LIMIT_SET=1; shift 2 ;;
     --no-watchdog)   WATCHDOG=0;             shift   ;;
@@ -266,6 +289,21 @@ check_limits() {
   printf '%s\n' "$LOG_MAX_FILE" | grep -qxE '[0-9]+'            || die "LOG_MAX_FILE: '$LOG_MAX_FILE' is not a number"
 }
 check_limits
+# Alerts are only useful if both halves are there, and the token is written into a file
+# that root sources: a stray newline in it would be run as a command.
+check_alerts() {
+  [ -z "$TG_TOKEN" ] || printf '%s\n' "$TG_TOKEN" | grep -qxE '[0-9]+:[A-Za-z0-9_-]+' \
+    || die "--tg-token: not a bot token (digits:letters, as BotFather prints it)"
+  [ -z "$TG_CHAT" ] || printf '%s\n' "$TG_CHAT" | grep -qxE -e '-?[0-9]+' -e '@[A-Za-z0-9_]+' \
+    || die "--tg-chat: expected a numeric chat id or @channelname"
+  [ -z "$TG_THREAD" ] || printf '%s\n' "$TG_THREAD" | grep -qxE '[0-9]+' \
+    || die "--tg-thread: expected a numeric topic id"
+  [ -n "$TG_LANG" ] || TG_LANG=en   # an env file written before the switch has no TG_LANG
+  case "$TG_LANG" in en|ru) ;; *) die "--tg-lang: expected en or ru" ;; esac
+  if [ -n "$TG_TOKEN" ] && [ -z "$TG_CHAT" ];  then die "--tg-token: give --tg-chat too"; fi
+  if [ -n "$TG_CHAT" ]  && [ -z "$TG_TOKEN" ]; then die "--tg-chat: give --tg-token too"; fi
+}
+check_alerts
 
 # A moving tag is a deliberate choice and is taken, but it is the one thing here that can
 # change the code under you; say so once.
@@ -416,9 +454,22 @@ if [ -r "$ENVF" ]; then
   if [ "$LOG_MAX_FILE_SET" = 0 ]; then
     V="$(sed -n 's/^LOG_MAX_FILE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && LOG_MAX_FILE="$V"
   fi
+  if [ "$TG_TOKEN_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_TOKEN=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_TOKEN="$V"
+  fi
+  if [ "$TG_CHAT_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_CHAT=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_CHAT="$V"
+  fi
+  if [ "$TG_THREAD_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_THREAD=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_THREAD="$V"
+  fi
+  if [ "$TG_LANG_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_LANG=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_LANG="$V"
+  fi
 fi
-# Restored values are sourced too: check them again before they reach docker.
+# Restored values are sourced too: check them again before they reach docker or curl.
 check_limits
+check_alerts
 
 # On a reinstall our own container holds the port — that is not a conflict.
 SOCKS_HOLDER="$(port_conflict "$SOCKS_PORT" "$BIND" || true)"
@@ -683,6 +734,13 @@ CONF_DIR=$CONF_DIR
 TUN_DEV=$TUN_DEV
 TUN_ADDR=$TUN_ADDR
 TUN_TABLE=$TUN_TABLE
+# Optional Telegram alerts; empty = off, and both halves are required. The token is the
+# bot's, so this file is chmod 0600 below. The watchdog sends alerts directly, never
+# through the tunnel: an alert about a dead tunnel must not depend on it.
+TG_TOKEN='$TG_TOKEN'
+TG_CHAT='$TG_CHAT'
+TG_THREAD='$TG_THREAD'
+TG_LANG=$TG_LANG
 # FAIL_THRESHOLD slow checks in a row rotate a slow tunnel; a dead or stalled tunnel,
 # a country failure and a Gemini refusal rotate at once. In a row, not within a window:
 # at the floor a degraded tunnel fails every check, while a passing check between two
@@ -1129,6 +1187,47 @@ S=(--socks5-hostname "${BIND:-127.0.0.1}:${SOCKS_PORT}")
 touch "$LOG" 2>/dev/null
 log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG"; }
 
+# Telegram, sent directly rather than through the tunnel: an alert about a dead tunnel
+# must not depend on it. The token is part of the URL, so it reaches curl through a
+# config on stdin — never argv, where any local user could read it in ps.
+notify() {
+  [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] || return 0
+  local text="$1"
+  [ "${TG_LANG:-en}" != ru ] || text="$2"
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
+    | curl -s -o /dev/null --max-time 10 -K - \
+        --data-urlencode "chat_id=${TG_CHAT}" \
+        ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
+        --data-urlencode "text=vps-psiphon @ $(hostname): $text" >/dev/null 2>&1 || true
+}
+
+# The watchdog keeps its technical reasons in the log, in English, so the journal stays
+# greppable whichever language the alerts are in. Russian alerts render the reason here.
+tg_reason_ru() {
+  local reason="${1%%; also *}"
+  local country="${reason#*Google sees }"
+  local slow='^slow-tunnel \(([0-9]+) KB/s < ([0-9]+) KB/s floor\)$'
+  if [[ "$reason" =~ $slow ]]; then
+    printf 'низкая скорость: %s КБ/с при минимуме %s КБ/с' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    case "$reason" in
+      socks-dead)        printf 'SOCKS-прокси не ответил' ;;
+      stalled-tunnel*)   printf 'SOCKS-прокси отвечает, но HTTP-ответа нет за 25 с' ;;
+      denied-country*)   printf 'Google определил регион %s: он запрещён в настройках' "${country%% *}" ;;
+      country-mismatch*) printf 'регион по данным Google: %s' "${country%%,*}" ;;
+      gemini-refused*)   printf 'Gemini отказал в доступе (код 1060)' ;;
+      gemini-captcha*)   printf 'Google отправил браузер на капчу (/sorry), проверка Gemini' ;;
+      gemini-denied*)    printf 'за капчей Google Search помещает выход в запрещённую страну' ;;
+      youtube-captcha*)  printf 'YouTube отправил браузер на капчу (/sorry)' ;;
+      *)                 printf 'см. журнал: vps-psiphon watchdog' ;;
+    esac
+  fi
+  if [[ "$1" == *'; also '* ]]; then
+    printf '; также: '
+    tg_reason_ru "${1#*; also }"
+  fi
+}
+
 # A switched-on impersonation without its build is a broken install. The installer never
 # leaves one, so nothing here works around it: the watchdog stops, judges and rotates
 # nothing, and its unit fails until the installer is run again.
@@ -1325,6 +1424,16 @@ if [ "$fails" -ge "${FAIL_THRESHOLD:-2}" ] || [ "$decisive" = 1 ]; then
   new="$(curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || echo '?')"
   log "rotated: $old -> $new"
   log_tunnels
+  # One alert per rotation, carrying the reason that caused it: an alert that only says
+  # "rotated" is not worth sending, and the log already has the detail. A rotation that
+  # did not bring the tunnel back is the case worth waking up for.
+  if [ "$new" = "?" ]; then
+    notify "rotated away from $old (${reason:-?}) — and the new tunnel does not answer yet" \
+           "ротация с $old (${reason:-?}) — новый туннель пока не отвечает"
+  else
+    notify "rotated $old -> $new${moved:+, region $moved} (${reason:-?})" \
+           "ротация $old -> $new${moved:+, регион $moved} ($(tg_reason_ru "${reason:-?}"))"
+  fi
 fi
 
 # Recorded against the tunnel this check judged: after a rotation it is the old one, so
@@ -1350,6 +1459,19 @@ BIND="${BIND:-127.0.0.1}"
 TUN_DEV="${TUN_DEV:-@P@}"
 TUN_TABLE="${TUN_TABLE:-}"
 S=(--socks5-hostname "${BIND}:${SOCKS_PORT}")
+
+# Same sender as the watchdog's, and the same rule: the token goes through curl's config
+# on stdin, never argv. Direct, not through the tunnel.
+notify() {
+  [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] || return 0
+  local text="$1"
+  [ "${TG_LANG:-en}" != ru ] || text="$2"
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
+    | curl -s -o /dev/null --max-time 10 -K - \
+        --data-urlencode "chat_id=${TG_CHAT}" \
+        ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
+        --data-urlencode "text=vps-psiphon @ $(hostname): $text" >/dev/null 2>&1 || true
+}
 
 # Starts the client on an empty config directory. The client keeps the servers it knows
 # there, and a plain restart kept bringing it back to the same server in the country;
@@ -1448,6 +1570,17 @@ case "${1:-status}" in
     awk -v a="$t0" -v b="$t1" '{s+=$1} END{printf "%.1f Mbit/s aggregate\n", s*8/(b-a)/1e6}' /tmp/@P@.speed ;;
   logs)     docker logs --tail "${2:-50}" "$NAME" ;;
   watchdog) tail -n "${2:-30}" /var/log/@P@-watchdog.log ;;
+  notify-test)
+    # Sent the same way the watchdog sends, so a token, chat id or topic that is wrong
+    # shows up here instead of at the first rotation. The Telegram API's answer is not
+    # surfaced: a wrong token answers 404 where a right one answers 200, and both look
+    # like silence from this side — check the chat.
+    if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT:-}" ]; then
+      echo "no Telegram configured: run the installer with --tg-token and --tg-chat"
+      exit 1
+    fi
+    notify "test alert from @P@ on $(hostname)" "тестовое сообщение от @P@ с $(hostname)"
+    echo "sent to chat ${TG_CHAT}${TG_THREAD:+ / topic $TG_THREAD} in ${TG_LANG:-en}; check the chat" ;;
   uninstall)
     systemctl disable --now @P@-watchdog.timer @P@-watchdog.service \
                             @P@.service >/dev/null 2>&1
