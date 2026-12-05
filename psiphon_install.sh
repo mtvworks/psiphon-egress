@@ -35,7 +35,32 @@
 set -euo pipefail
 
 VERSION=1.5
-IMAGE="${IMAGE:-swarupsengupta2007/psiphon:latest}"
+# Digest-pinned by default. Upstream ships :latest, which re-resolves on every pull: the
+# code running on the node can change without a single local edit, and nothing announces
+# it. A digest is reproducible — `--image ref:tag` still accepts a moving tag, with a
+# warning.
+IMAGE_DEFAULT_DIGEST="sha256:26bb31230f2c99defcb4f1e3d912037aeba0971333a17eb55b37f3e5bf7f69c0"
+IMAGE_DEFAULT="swarupsengupta2007/psiphon:latest@$IMAGE_DEFAULT_DIGEST"
+# Asked for (flag or environment) or not: an image moved on by `vps-psiphon
+# update-image` must survive a reinstall, not be rolled back to the digest shipped here.
+IMAGE_SET=0; [ -n "${IMAGE:-}" ] && IMAGE_SET=1
+IMAGE="${IMAGE:-$IMAGE_DEFAULT}"
+
+# Container ceilings. A tunnel that leaks must not take the node down with it: on a 1 GB
+# VPS the OOM killer picks the largest process, and that is xray, not psiphon. Steady
+# state measured across three nodes is 8-22 MiB, so 512m is ~25x headroom and still a
+# ceiling. json-file logging is unbounded by default and psiphon is chatty on every dial,
+# hence the rotation caps. Asked for (flag or environment) or not, like IMAGE: a ceiling
+# lowered by hand for a small node must survive a reinstall.
+MEM_LIMIT_SET=0;    [ -n "${MEM_LIMIT:-}" ]    && MEM_LIMIT_SET=1
+PIDS_LIMIT_SET=0;   [ -n "${PIDS_LIMIT:-}" ]   && PIDS_LIMIT_SET=1
+LOG_MAX_SIZE_SET=0; [ -n "${LOG_MAX_SIZE:-}" ] && LOG_MAX_SIZE_SET=1
+LOG_MAX_FILE_SET=0; [ -n "${LOG_MAX_FILE:-}" ] && LOG_MAX_FILE_SET=1
+MEM_LIMIT="${MEM_LIMIT:-512m}"
+PIDS_LIMIT="${PIDS_LIMIT:-256}"
+LOG_MAX_SIZE="${LOG_MAX_SIZE:-10m}"
+LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
+
 INSTANCE=1
 # Chosen after preflight: the default address exists only once docker is running.
 BIND="${BIND:-}"
@@ -122,7 +147,16 @@ psiphon_install.sh $VERSION [options]
   --bind-loopback      listen on 127.0.0.1 instead: narrower — containers on the
                        default bridge cannot reach it. Neither default is
                        reachable from outside.
-  --image REF          container image, default swarupsengupta2007/psiphon:latest
+  --image REF          container image. Default: swarupsengupta2007/psiphon:latest,
+                       pinned to a digest — :latest re-resolves on every pull, so the
+                       code on the node could change with no local edit. A ref with a
+                       moving tag is accepted, with a warning; the tag is what
+                       `vps-psiphon update-image` then follows
+  --memory SIZE        container memory ceiling, default 512m. On a 1 GB node the OOM
+                       killer reaches for the largest process, and that is xray, not
+                       psiphon. Remembered across reinstalls
+  --pids-limit N       process ceiling inside the container, default 256. Remembered
+                       across reinstalls
   --no-watchdog        skip the watchdog
 U
 }
@@ -159,7 +193,9 @@ while [ $# -gt 0 ]; do
       exit 1 ;;
     --bind)          BIND="${2:?}";          shift 2 ;;
     --bind-loopback) BIND=127.0.0.1;         shift   ;;
-    --image)         IMAGE="${2:?}";         shift 2 ;;
+    --image)         IMAGE="${2:?}"; IMAGE_SET=1; shift 2 ;;
+    --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
+    --pids-limit)    PIDS_LIMIT="${2:?}"; PIDS_LIMIT_SET=1; shift 2 ;;
     --no-watchdog)   WATCHDOG=0;             shift   ;;
     -h|--help)       usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage; exit 1 ;;
@@ -168,6 +204,21 @@ done
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Image references are kept as repo:tag@sha256:… — the digest is what runs, the tag is
+# what `update-image` follows, so a node installed from :v2 keeps getting v2 and never
+# drifts to whatever :latest has become. A tag lives after the last '/', so a registry
+# port (host:5000/x) is never taken for one. A reference with no tag follows :latest.
+img_repo()   { local r="${1%@*}"; case "${r##*/}" in *:*) r="${r%:*}" ;; esac; printf '%s' "$r"; }
+img_tag()    { local r="${1%@*}"; case "${r##*/}" in *:*) printf '%s' "${r##*:}" ;; *) printf latest ;; esac; }
+img_tagged() { local r="${1%@*}"; case "${r##*/}" in *:*) return 0 ;; esac; return 1; }
+img_digest() { case "$1" in *@*) printf '%s' "${1#*@}" ;; esac; }
+# What docker inspects or removes: repo@digest when pinned, the reference as given
+# otherwise. The tag is bookkeeping and is kept out of those lookups.
+img_canon()  {
+  local d; d="$(img_digest "$1")"
+  if [ -n "$d" ]; then printf '%s@%s' "$(img_repo "$1")" "$d"; else printf '%s' "$1"; fi
+}
 
 # ---------------------------------------------------------------- instance --
 # Every name derives from the prefix, so two instances share nothing but the image.
@@ -200,6 +251,27 @@ if [ "$INSTANCE" = 1 ]; then TUN_TAG=psiphon-tun; else TUN_TAG="psiphon-tun-$INS
 # Writes stdin to $1 with @P@ replaced by the prefix. The scripts below stay in quoted
 # heredocs — nothing in them expands at install time — and only the prefix is filled in.
 put() { sed "s/@P@/$P/g" > "$1"; }
+
+# ------------------------------------------------------------------- inputs --
+# Checked before anything is written: these land in the env file that root sources, and
+# are spliced into docker arguments.
+printf '%s\n' "$IMAGE" | grep -qxE '[A-Za-z0-9._/:@-]+' || die "--image: '$IMAGE' is not an image reference"
+printf '%s\n' "$NAME"  | grep -qxE '[A-Za-z0-9][A-Za-z0-9_.-]*' || die "NAME: '$NAME' is not a container name"
+# Checked again after the stored values are restored, since those are sourced too and go
+# straight into docker arguments.
+check_limits() {
+  printf '%s\n' "$MEM_LIMIT"    | grep -qxE '[0-9]+[bkmgBKMG]?' || die "--memory: '$MEM_LIMIT' is not a size like 512m"
+  printf '%s\n' "$PIDS_LIMIT"   | grep -qxE '[0-9]+'            || die "--pids-limit: '$PIDS_LIMIT' is not a number"
+  printf '%s\n' "$LOG_MAX_SIZE" | grep -qxE '[0-9]+[kmgKMG]?'   || die "LOG_MAX_SIZE: '$LOG_MAX_SIZE' is not a size like 10m"
+  printf '%s\n' "$LOG_MAX_FILE" | grep -qxE '[0-9]+'            || die "LOG_MAX_FILE: '$LOG_MAX_FILE' is not a number"
+}
+check_limits
+
+# A moving tag is a deliberate choice and is taken, but it is the one thing here that can
+# change the code under you; say so once.
+if img_tagged "$IMAGE" && [ -z "$(img_digest "$IMAGE")" ]; then
+  printf '\033[1;33m  !! image %s is not pinned by digest: a pull can change it\033[0m\n' "$IMAGE"
+fi
 
 # ---------------------------------------------------------------- preflight --
 [ "$(id -u)" = 0 ] || die "run as root"
@@ -327,7 +399,26 @@ if [ -r "$ENVF" ]; then
     [ -n "$V" ] || V="$(sed -n 's/^IMPERSONATE=//p' "$ENVF" | head -1)"
     [ -n "$V" ] && IMPERSONATE_GEMINI="$V"
   fi
+  # The image likewise: a node moved on by update-image must not fall back to the digest
+  # shipped here on the next reinstall.
+  if [ "$IMAGE_SET" = 0 ]; then
+    V="$(sed -n 's/^IMAGE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && IMAGE="$V"
+  fi
+  if [ "$MEM_LIMIT_SET" = 0 ]; then
+    V="$(sed -n 's/^MEM_LIMIT=//p' "$ENVF" | head -1)"; [ -n "$V" ] && MEM_LIMIT="$V"
+  fi
+  if [ "$PIDS_LIMIT_SET" = 0 ]; then
+    V="$(sed -n 's/^PIDS_LIMIT=//p' "$ENVF" | head -1)"; [ -n "$V" ] && PIDS_LIMIT="$V"
+  fi
+  if [ "$LOG_MAX_SIZE_SET" = 0 ]; then
+    V="$(sed -n 's/^LOG_MAX_SIZE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && LOG_MAX_SIZE="$V"
+  fi
+  if [ "$LOG_MAX_FILE_SET" = 0 ]; then
+    V="$(sed -n 's/^LOG_MAX_FILE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && LOG_MAX_FILE="$V"
+  fi
 fi
+# Restored values are sourced too: check them again before they reach docker.
+check_limits
 
 # On a reinstall our own container holds the port — that is not a conflict.
 SOCKS_HOLDER="$(port_conflict "$SOCKS_PORT" "$BIND" || true)"
@@ -574,6 +665,11 @@ cat > "$ENVF" <<EOF
 # NOTE: this file is sourced by the shell, so any value containing spaces MUST be
 # quoted. Unquoted, everything after the first space is run as a command.
 IMAGE=$IMAGE
+# Container ceilings, so a reboot applies what this run settled on.
+MEM_LIMIT=$MEM_LIMIT
+PIDS_LIMIT=$PIDS_LIMIT
+LOG_MAX_SIZE=$LOG_MAX_SIZE
+LOG_MAX_FILE=$LOG_MAX_FILE
 NAME=$NAME
 BIND=$BIND
 SOCKS_PORT=$SOCKS_PORT
@@ -759,8 +855,12 @@ chown -R 1000:1000 "$CONF_DIR"
 
 # On the host's network, unprivileged. The health check watches the SOCKS port, the one
 # xray dials; the image's own watches the HTTP port, which may be off.
+# Ceilings and log rotation: a tunnel that leaks must not take the node down with it,
+# and json-file logging is unbounded by default while psiphon is chatty on every dial.
 exec docker run --rm --name "$NAME" \
   --network host --device /dev/net/tun --user 1000:1000 \
+  --memory "${MEM_LIMIT:-512m}" --pids-limit "${PIDS_LIMIT:-256}" \
+  --log-opt "max-size=${LOG_MAX_SIZE:-10m}" --log-opt "max-file=${LOG_MAX_FILE:-3}" \
   --health-cmd "netstat -ltn | grep -q ':${SOCKS_PORT} '" \
   -v "${CONF_DIR}:/config" \
   --entrypoint psiphon "$IMAGE" \
