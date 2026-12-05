@@ -1,8 +1,16 @@
 [РУССКОЕ ЧИТАЙМЕНЯ](README-RU.md)
 
-# vps-psiphon
+# psiphon-egress
 
 Psiphon as an egress point for an xray/remnawave node.
+
+This is a copy of [Chara-Freedom/vps-psiphon](https://github.com/Chara-Freedom/vps-psiphon)
+(MIT) taken at **v1.5**, with our additions on top: the image is pinned by digest and
+carried forward by `update-image`, the container runs under memory, process and log
+ceilings, the watchdog alerts through Telegram (English or Russian) and checks the
+services the exit is actually for, and `routing`, `verify` and metrics answer the
+questions the outbound alone cannot. [CREDITS.md](CREDITS.md) says what came from where
+and what we changed — the base is theirs, the additions are ours.
 
 The script runs the Psiphon client in a container on the host's network, under systemd
 supervision, and gives xray two ways into one tunnel: a SOCKS5 on a host-private address,
@@ -61,14 +69,20 @@ own tun device, so xray can hold all their outbounds at once and split traffic b
 ## Install
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/main/psiphon_install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/mtvworks/psiphon-egress/main/psiphon_install.sh) \
+  --no-http --bind-loopback --region 'DE,NL,FR,AT,CH,SE'
 ```
 
-With an explicit exit country:
+With an explicit exit country only:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/main/psiphon_install.sh) --region DE
+bash <(curl -fsSL https://raw.githubusercontent.com/mtvworks/psiphon-egress/main/psiphon_install.sh) --region DE
 ```
+
+A node we actually run it on takes `--no-http` because on a Remnawave node port 8080 is
+frequently already taken by CrowdSec's local API, and `--bind-loopback` because the
+node's xray runs in the host's network namespace. Drop that flag if yours does not: the
+installer then binds the docker0 gateway, which bridged containers can reach.
 
 Requires root, docker, curl, iproute2 (`ip`), a tun device (`/dev/net/tun`) and Linux
 5.7 or newer: the client runs unprivileged and binds its own dials to the public
@@ -94,7 +108,15 @@ interface.
 | `--no-impersonate-gemini` | — | turn it off again; curl-impersonate is removed once neither is on |
 | `--bind ADDR` | docker0 gateway | host address the proxies listen on; the first IPv4 address of its interface |
 | `--bind-loopback` | — | listen on `127.0.0.1` instead of the gateway |
-| `--image REF` | `swarupsengupta2007/psiphon:latest` | container image |
+| `--image REF` | `swarupsengupta2007/psiphon:latest`, pinned to a digest | container image. Upstream ships a moving `:latest`, which re-resolves on every pull — the code on the node could change with no local edit and no announcement. A ref with a moving tag is accepted, with a warning. A reinstall, and a later `update-image`, keep whatever this node settled on |
+| `--memory SIZE` | 512m | container memory ceiling. On a 1 GB node the OOM killer reaches for the largest process, and that is xray, not psiphon. Steady state measured across three nodes is 8-22 MiB |
+| `--pids-limit N` | 256 | process ceiling inside the container |
+| `--tg-token TOKEN` | — | Telegram bot token. The watchdog then alerts on every rotation with its reason, and when a rotation did not bring the tunnel back. Prefer `VPSPSI_TG_TOKEN` in the environment: a token on a command line is visible in `ps`. Kept in `/etc/default/vps-psiphon` at mode 0600 |
+| `--tg-chat ID` | — | chat id or `@channel` the alerts go to |
+| `--tg-thread ID` | — | forum topic inside that chat (`message_thread_id`) |
+| `--tg-lang en\|ru` | en | language of the alert texts. The watchdog log and the metrics stay in English, so the journal stays greppable either way |
+| `--probe-urls 'URL…'` | `https://gemini.google.com/app` | services the exit is for, fetched through the tunnel on every check; a 403 or 451 from any of them rotates at once. `''` turns it off — see The services the exit is for |
+| `--metrics-dir DIR` | the collector's directory, if it exists | write Prometheus metrics for node_exporter's textfile collector after every check. `''` turns it off |
 | `--no-watchdog` | — | skip the watchdog |
 
 An empty region means auto — the fastest server in any country.
@@ -392,10 +414,17 @@ it. The setting is remembered across reinstalls and applies from the next restar
 ## Managing it
 
 ```
-vps-psiphon                 state: region, server's country, exit IP, Google's verdict, Gemini's answer
+vps-psiphon                 state: region, server's country, exit IP, Google's verdict, targets, Gemini's answer
+vps-psiphon verify          exposure + a real SOCKS handshake, and the state of the packet path
+vps-psiphon routing         the panel rules the outbound is useless without, with the reasoning
 vps-psiphon rotate          fresh tunnel → different exit IP
 vps-psiphon region JP       change exit country
 vps-psiphon pool 'DE NL FR' countries to rotate through ('' clears it)
+vps-psiphon update-image [--check] [REF]
+                            move the digest pin to the followed tag's build; --check only reports
+vps-psiphon gemini [--direct]
+                            ask Gemini now, through the tunnel or from the host's own address
+vps-psiphon notify-test     send a test Telegram alert
 vps-psiphon speed           50 MB single stream + 4 streams aggregate
 vps-psiphon logs [n]        Psiphon client log
 vps-psiphon watchdog [n]    watchdog journal
@@ -422,9 +451,100 @@ A second instance answers to `vps-psiphon-2`, with the same commands.
 | `/var/log/vps-psiphon-watchdog.log` | watchdog journal |
 | `/var/lib/vps-psiphon-watchdog.state` | watchdog counters |
 | `/var/lib/vps-psiphon-watchdog.seen` | the last tunnel the watchdog logged |
+| `/etc/logrotate.d/vps-psiphon` | weekly rotation of the watchdog log |
+| `<metrics-dir>/vps-psiphon.prom` | Prometheus metrics, with `--metrics-dir` or when a collector directory exists |
 
 For instance N > 1, every name above carries `-N`: `/etc/default/vps-psiphon-2`,
 `vps-psiphon-2.service`, `/opt/vps-psiphon-2/config` and so on.
+
+## What this copy adds
+
+Nothing here replaces a mechanism upstream has; each plugs a hole the mechanisms above
+leave open.
+
+### The image is pinned by digest, and `update-image` moves the pin
+
+`IMAGE` is stored as `repo:tag@sha256:…`: the digest is what runs, the tag is what
+updates follow. A pull can no longer change the code under you silently — which also
+means the node never picks up a fix on its own:
+
+- `vps-psiphon update-image --check` pulls the followed tag and shows whether the digest
+  moved; nothing changes, no restart.
+- `vps-psiphon update-image` switches to the new digest, restarts the tunnel (live
+  connections drop) and removes the old image.
+- `vps-psiphon update-image repo:v3` switches **and** makes `:v3` the followed tag from
+  then on. A bare digest pins that build and keeps the tag.
+
+The old image stays on disk until the new build has carried a request. If it has not,
+the pin goes back and the old build runs again: a broken release costs one restart, not
+a dead tunnel and a re-pull by digest. A reinstall keeps both the pin and the followed
+tag.
+
+### Ceilings on the container
+
+`--memory 512m`, `--pids-limit 256` and `--log-opt max-size=10m,max-file=3`. On a 1 GB
+node the OOM killer reaches for the largest process, and that is xray, not psiphon; the
+client's steady state measured across three nodes is 8-22 MiB. json-file logging is
+unbounded by default and psiphon is chatty on every dial. The watchdog log is rotated
+weekly through `/etc/logrotate.d/vps-psiphon`. Both ceilings are remembered across
+reinstalls, so a node sized down by hand stays that way.
+
+### Alerts through Telegram, in English or Russian
+
+`--tg-token` and `--tg-chat` (plus `--tg-thread` for a forum topic) turn on an alert on
+every rotation — with the reason, the old and new exit, and the region step — and one
+when a rotation did not bring the tunnel back. Alerts go directly, never through the
+tunnel: an alert about a dead tunnel must not depend on it. The token is written into
+`/etc/default/vps-psiphon` at mode 0600 and reaches curl through its config on stdin, so
+it is never in `ps`. `--tg-lang ru` sends the texts in Russian; the journal and the
+metrics stay in English. `vps-psiphon notify-test` checks the setup.
+
+### The services the exit is for
+
+A tunnel can be alive, fast and in an accepted country and still be useless: on
+2026-10-19 `gemini.google.com` answered **403** through an AT exit for hours while every
+other check read green, until a rotation was made by hand. So the watchdog also fetches
+the services listed in `PROBE_URLS` (`--probe-urls`, default
+`https://gemini.google.com/app`), through the tunnel, on every check:
+
+- a GET cut off at 64 KB — a check costs the head of a page, not the page;
+- a **403 or 451** from any of them is a failure like a wrong country: it rotates at
+  once;
+- nothing else is judged — not a timeout, a 5xx or a redirect. The target can be down
+  for reasons of its own, and a dead tunnel is caught by the other checks.
+
+`vps-psiphon status` fetches the same URLs and prints a `target` line for each, with the
+same verdict the watchdog will reach.
+
+### Metrics
+
+If `/var/lib/node_exporter/textfile_collector` exists (or `--metrics-dir` points
+elsewhere), the watchdog writes `vps-psiphon.prom` there after every check:
+`vps_psiphon_up`, `vps_psiphon_check_ok`, `vps_psiphon_throughput_kbps`,
+`vps_psiphon_failures`, `vps_psiphon_target_refused`, `vps_psiphon_gemini_result`
+(0 ok, 1 refused, 2 inconclusive, 3 captcha, 4 denied), `vps_psiphon_country_info`
+labelled by country, and `vps_psiphon_last_check_timestamp_seconds`. Instance 2 writes
+`vps_psiphon_2_*` beside it. The file is written to a temporary name and renamed, so a
+scrape never reads half of one.
+
+### `routing` and `verify`
+
+`vps-psiphon routing` prints the panel rules both outbounds need — the packet path's
+`freedom` + `sendThrough` line included — and the scoped pair for tunnelling one service
+rather than everything. `vps-psiphon verify` judges every listener on the SOCKS and HTTP
+ports (a second one on a wildcard is exactly what it exists to catch), reports the state
+of the packet path, and prints the one external test that means anything.
+
+**Do not use `nc -z`, or any TCP-connect probe, to decide whether the port is exposed.**
+Some providers tarpit every port and complete the TCP handshake for ports nothing listens
+on. On such a host `nc -z` reports "open" for a port that is firmly closed — and reports
+exactly the same for one that is genuinely exposed, so it cannot distinguish the safe
+case from the dangerous one. Only a real SOCKS handshake can:
+
+```bash
+# from another machine — it must FAIL
+curl --max-time 20 --socks5-hostname <host>:1080 https://api.ipify.org
+```
 
 ## The watchdog
 
