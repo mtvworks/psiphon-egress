@@ -146,7 +146,10 @@ ok "IMPERSONATE=1 migrates to IMPERSONATE_GEMINI=1"
 
 # An older installer left the probe list unquoted with backslash-escaped spaces; such a
 # file must be repaired on reinstall, not refused.
-sed -i "s|^PROBE_URLS=.*|PROBE_URLS=https://gemini.google.com/app\\ https://notebook.google.com/|" "$ENVF"
+# Single quotes: sed must receive \\  so that it writes a literal backslash before the
+# space, which is what the old installer produced.
+sed -i 's|^PROBE_URLS=.*|PROBE_URLS=https://gemini.google.com/app\\ https://notebook.google.com/|' "$ENVF"
+grep -q 'app\\ https' "$ENVF" || fail "the test did not write an escaped list"
 bash psiphon_install.sh --no-http --bind-loopback > "$WORK/escaped.log" 2>&1 \
   || { cat "$WORK/escaped.log"; fail "a backslash-escaped probe list stopped the reinstall"; }
 grep -q "^PROBE_URLS='https://gemini.google.com/app https://notebook.google.com/'$" "$ENVF" \

@@ -541,6 +541,10 @@ fi
 # Restored values are sourced too: check them again before they reach docker or curl.
 check_limits
 check_alerts
+# The probe list in particular: an env file written by an older installer carries it
+# unquoted with backslash-escaped spaces, which curl would take for part of the URL.
+normalise_probes
+check_probes
 
 # On a reinstall our own container holds the port — that is not a conflict.
 SOCKS_HOLDER="$(port_conflict "$SOCKS_PORT" "$BIND" || true)"
