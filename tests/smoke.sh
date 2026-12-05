@@ -153,6 +153,9 @@ grep -q "^PROBE_URLS='https://gemini.google.com/app https://notebook.google.com/
   || fail "the escaped probe list was not normalised: $(grep '^PROBE_URLS=' "$ENVF")"
 ok "a backslash-escaped probe list is repaired, not refused"
 
+grep -q '^EGRESS_REGION=DE$' "$ENVF" || fail "the pinned region was not kept: $(grep '^EGRESS_REGION=' "$ENVF")"
+ok "a pinned region survives a reinstall with no --region"
+
 grep -q '^MEM_LIMIT=256m' "$ENVF" || fail "the memory ceiling was not kept"
 grep -q '^TG_LANG=ru' "$ENVF" || fail "the alert language was not kept"
 grep -q '^PROBE_URLS=.https://gemini' "$ENVF" || fail "the probe list was not kept"

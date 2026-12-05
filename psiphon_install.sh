@@ -469,6 +469,19 @@ if [ -r "$ENVF" ]; then
   if [ "$PUBLISH_HTTP_SET" = 0 ]; then
     V="$(sed -n 's/^PUBLISH_HTTP=//p' "$ENVF" | head -1)"; [ -n "$V" ] && PUBLISH_HTTP="$V"
   fi
+  # The region too, or a reinstall with no --region quietly means auto: the country the
+  # operator pinned is dropped, the tunnel comes up on the fastest server anywhere, and
+  # the change of region wipes the cached config and server list with it. What is stored
+  # may be a later pool step than the one first asked for — that is where the tunnel is
+  # now, so it is kept. An explicit --region, '' included, wins (REGION_POOL_SET), and so
+  # does EGRESS_REGION from the environment.
+  if [ "$REGION_POOL_SET" = 0 ] && [ -z "$EGRESS_REGION" ]; then
+    V="$(sed -n 's/^EGRESS_REGION=//p' "$ENVF" | head -1 | tr -d "'")"
+    case "$V" in
+      [A-Za-z][A-Za-z]) EGRESS_REGION="$(printf '%s' "$V" | tr '[:lower:]' '[:upper:]')" ;;
+      *) EGRESS_REGION="" ;;
+    esac
+  fi
   if [ "$IMPERSONATE_YOUTUBE_SET" = 0 ]; then
     V="$(sed -n 's/^IMPERSONATE_YOUTUBE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && IMPERSONATE_YOUTUBE="$V"
   fi
