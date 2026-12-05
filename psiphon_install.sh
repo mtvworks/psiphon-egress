@@ -85,6 +85,10 @@ if [ -n "${VPSPSI_TG_TOKEN+x}" ]; then TG_TOKEN="$VPSPSI_TG_TOKEN"; TG_TOKEN_SET
 # default. '' turns the check off.
 PROBE_URLS_DEFAULT="https://gemini.google.com/app"
 PROBE_URLS=""; PROBE_URLS_SET=0
+# node_exporter textfile collector directory for the watchdog's metrics. Unset means:
+# keep the stored value, else use the collector's usual directory if it exists.
+METRICS_DIR=""; METRICS_DIR_SET=0
+METRICS_DIR_DEFAULT=/var/lib/node_exporter/textfile_collector
 # Where Google withholds service, plus CN, which blocks Google itself. Checked first
 # and in every mode; a false positive costs one rotation.
 DENY_REGIONS_DEFAULT="RU BY IR SY CU KP CN VE"
@@ -186,6 +190,9 @@ psiphon_install.sh $VERSION [options]
                        once. Default https://gemini.google.com/app, '' turns it off.
                        Nothing else is judged — a timeout or a 5xx says nothing about
                        the exit. Remembered across reinstalls
+  --metrics-dir DIR    write Prometheus metrics (node_exporter textfile collector) after
+                       every check. Default: the collector's usual directory, if it
+                       exists. '' turns it off. Remembered across reinstalls
   --no-watchdog        skip the watchdog
 U
 }
@@ -228,6 +235,7 @@ while [ $# -gt 0 ]; do
     --tg-thread)     TG_THREAD="${2:-}"; TG_THREAD_SET=1; shift 2 ;;
     --tg-lang)       TG_LANG="${2:-}";   TG_LANG_SET=1;   shift 2 ;;
     --probe-urls)    PROBE_URLS="${2:-}"; PROBE_URLS_SET=1; shift 2 ;;
+    --metrics-dir)   METRICS_DIR="${2:-}"; METRICS_DIR_SET=1; shift 2 ;;
     --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
     --pids-limit)    PIDS_LIMIT="${2:?}"; PIDS_LIMIT_SET=1; shift 2 ;;
     --no-watchdog)   WATCHDOG=0;             shift   ;;
@@ -328,6 +336,8 @@ check_probes() {
   done
 }
 check_probes
+[ -z "$METRICS_DIR" ] || printf '%s\n' "$METRICS_DIR" | grep -qxE '/[A-Za-z0-9._/-]*' \
+  || die "--metrics-dir: expected an absolute path"
 
 # A moving tag is a deliberate choice and is taken, but it is the one thing here that can
 # change the code under you; say so once.
@@ -496,8 +506,18 @@ if [ -r "$ENVF" ]; then
     PROBE_URLS="$(sed -n 's/^PROBE_URLS=//p' "$ENVF" | head -1 | tr -d "'")"
     PROBE_URLS_SET=1
   fi
+  if [ "$METRICS_DIR_SET" = 0 ] && grep -q '^METRICS_DIR=' "$ENVF"; then
+    METRICS_DIR="$(sed -n 's/^METRICS_DIR=//p' "$ENVF" | head -1 | tr -d "'")"
+    METRICS_DIR_SET=1
+  fi
 fi
 [ "$PROBE_URLS_SET" = 1 ] || PROBE_URLS="$PROBE_URLS_DEFAULT"
+# Off unless a collector is actually there: an empty directory of nowhere would only fail
+# the write at every check.
+if [ "$METRICS_DIR_SET" = 0 ] && [ -z "$METRICS_DIR" ] && [ -d "$METRICS_DIR_DEFAULT" ]; then
+  METRICS_DIR="$METRICS_DIR_DEFAULT"
+fi
+[ -z "$METRICS_DIR" ] || [ -d "$METRICS_DIR" ] || die "--metrics-dir: $METRICS_DIR is not a directory"
 # Restored values are sourced too: check them again before they reach docker or curl.
 check_limits
 check_alerts
@@ -776,6 +796,9 @@ TG_LANG=$TG_LANG
 # any of them rotates at once: Google refuses single Psiphon exits per service while the
 # other checks read green. '' turns it off. Space separated; quoted because it is sourced.
 PROBE_URLS='$PROBE_URLS'
+# Prometheus metrics, written after every check for node_exporter's textfile collector.
+# Empty = off. A scrape reads a renamed file, never half of one.
+METRICS_DIR='$METRICS_DIR'
 # FAIL_THRESHOLD slow checks in a row rotate a slow tunnel; a dead or stalled tunnel,
 # a country failure and a Gemini refusal rotate at once. In a row, not within a window:
 # at the floor a degraded tunnel fails every check, while a passing check between two
@@ -1177,6 +1200,22 @@ YTC
 chmod 755 "/usr/local/sbin/$P-youtube-check"
 
 # ---- watchdog ---------------------------------------------------------------
+# The watchdog appends a few lines every five minutes, forever. copytruncate because it
+# opens the file per line and holds nothing to signal.
+if [ -d /etc/logrotate.d ]; then
+  put "/etc/logrotate.d/$P" <<'LR'
+/var/log/@P@-watchdog.log {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+LR
+fi
+
 put "/usr/local/sbin/$P-watchdog" <<'WD'
 #!/usr/bin/env bash
 # Rotation triggers. Each rotates at the first failure except a slow tunnel (5), which
@@ -1495,6 +1534,48 @@ if [ "$fails" -ge "${FAIL_THRESHOLD:-2}" ] || [ "$decisive" = 1 ]; then
   fi
 fi
 
+# node_exporter textfile collector. Written to a temporary file in the same directory
+# and renamed, so a scrape never reads half a file.
+if [ -n "${METRICS_DIR:-}" ] && [ -d "$METRICS_DIR" ]; then
+  # A metric name takes letters, digits and underscores: the instance prefix is
+  # sanitised, so instance 2 writes vps_psiphon_2_* beside instance 1's vps_psiphon_*.
+  MP="$(printf '%s' '@P@' | tr '-' '_')"
+  mf="$(mktemp "$METRICS_DIR/.@P@.prom.XXXXXX" 2>/dev/null)" && {
+    {
+      echo "# HELP ${MP}_up 1 if the SOCKS5 liveness probe succeeded on the last check."
+      echo "# TYPE ${MP}_up gauge"
+      echo "${MP}_up $alive"
+      echo "# HELP ${MP}_check_ok 1 if the last check found nothing to rotate for."
+      echo "# TYPE ${MP}_check_ok gauge"
+      echo "${MP}_check_ok $([ -z "$reason" ] && echo 1 || echo 0)"
+      if [ -n "$kbps" ]; then
+        echo "# HELP ${MP}_throughput_kbps Rate of the watchdog YouTube fetch, KB/s."
+        echo "# TYPE ${MP}_throughput_kbps gauge"
+        echo "${MP}_throughput_kbps $kbps"
+      fi
+      echo "# HELP ${MP}_failures Failed checks in a row; a decisive one rotates at once."
+      echo "# TYPE ${MP}_failures gauge"
+      echo "${MP}_failures $fails"
+      echo "# HELP ${MP}_target_refused 1 if a PROBE_URLS target refused this exit (403/451)."
+      echo "# TYPE ${MP}_target_refused gauge"
+      echo "${MP}_target_refused $([ -n "$refused" ] && echo 1 || echo 0)"
+      if [ -n "${grc:-}" ]; then
+        echo "# HELP ${MP}_gemini_result Last Gemini check: 0 ok, 1 refused (1060), 2 inconclusive, 3 captcha, 4 denied."
+        echo "# TYPE ${MP}_gemini_result gauge"
+        echo "${MP}_gemini_result $grc"
+      fi
+      if [ -n "$gl" ]; then
+        echo "# HELP ${MP}_country_info Google's country verdict about this exit."
+        echo "# TYPE ${MP}_country_info gauge"
+        echo "${MP}_country_info{gl=\"$gl\"} 1"
+      fi
+      echo "# HELP ${MP}_last_check_timestamp_seconds Time of the last watchdog check."
+      echo "# TYPE ${MP}_last_check_timestamp_seconds gauge"
+      echo "${MP}_last_check_timestamp_seconds $(date +%s)"
+    } > "$mf" && chmod 644 "$mf" && mv -f "$mf" "$METRICS_DIR/@P@.prom" || rm -f "$mf"
+  }
+fi
+
 # Recorded against the tunnel this check judged: after a rotation it is the old one, so
 # the next check finds a different tunnel and starts from zero.
 printf "fails=%s\ntunnel=%s\n" "$fails" "$started" > "$STATE"
@@ -1530,6 +1611,41 @@ notify() {
         --data-urlencode "chat_id=${TG_CHAT}" \
         ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
         --data-urlencode "text=vps-psiphon @ $(hostname): $text" >/dev/null 2>&1 || true
+}
+
+# The installer's own image helpers, repeated here because each generated script stands
+# alone: repo:tag@sha256:… keeps the digest that runs and the tag that updates follow.
+img_repo()   { local r="${1%@*}"; case "${r##*/}" in *:*) r="${r%:*}" ;; esac; printf '%s' "$r"; }
+img_tag()    { local r="${1%@*}"; case "${r##*/}" in *:*) printf '%s' "${r##*:}" ;; *) printf latest ;; esac; }
+img_tagged() { local r="${1%@*}"; case "${r##*/}" in *:*) return 0 ;; esac; return 1; }
+img_digest() { case "$1" in *@*) printf '%s' "${1#*@}" ;; esac; }
+img_canon()  {
+  local d; d="$(img_digest "$1")"
+  if [ -n "$d" ]; then printf '%s@%s' "$(img_repo "$1")" "$d"; else printf '%s' "$1"; fi
+}
+
+# Removes a pinned image: its digest, and its tag while that tag still names this very
+# image. A pull by tag leaves the tag on the build, so removing the digest alone would
+# only untag it and keep it on disk; a tag that has since moved to another build belongs
+# to that build and is left alone. Docker refuses either while something still uses the
+# image, which is fine.
+rm_image() {
+  local c t cid
+  c="$(img_canon "$1")"; t="$(img_repo "$1"):$(img_tag "$1")"
+  cid="$(docker image inspect -f '{{.Id}}' "$c" 2>/dev/null)" || return 1
+  [ -n "$cid" ] || return 1
+  if [ "$(docker image inspect -f '{{.Id}}' "$t" 2>/dev/null)" = "$cid" ]; then
+    docker image rm "$t" >/dev/null 2>&1
+  fi
+  docker image rm "$c" >/dev/null 2>&1
+}
+
+# The lock shared with the watchdog and the installer: a command that restarts the
+# tunnel or rewrites the env file waits for whichever holds it, and a watchdog check
+# that starts meanwhile skips itself.
+take_lock() {
+  exec 9>/run/@P@.lock
+  flock -w 600 9 || { echo "another @P@ operation has held the lock for 10 minutes — try again" >&2; exit 1; }
 }
 
 # Starts the client on an empty config directory. The client keeps the servers it knows
@@ -1788,8 +1904,11 @@ R
           /etc/systemd/system/@P@-watchdog.timer
     systemctl daemon-reload
     systemctl reset-failed @P@.service @P@-watchdog.service >/dev/null 2>&1
-    # Docker refuses while anything else references the image, which is fine.
-    docker image rm "$IMAGE" >/dev/null 2>&1
+    # Docker refuses while anything else references the image, which is fine. Both the
+    # digest and the tag are ours to drop: a reinstall pulls them again.
+    rm_image "$IMAGE" || docker image rm "$IMAGE" >/dev/null 2>&1
+    [ -n "${METRICS_DIR:-}" ] && rm -f "$METRICS_DIR/@P@.prom"
+    rm -f /etc/logrotate.d/@P@
     rm -f /usr/local/sbin/@P@-run /usr/local/sbin/@P@-watchdog \
           /usr/local/sbin/@P@-prestart \
           /usr/local/sbin/@P@-advance-region /usr/local/sbin/@P@-gemini-check \
@@ -1810,7 +1929,7 @@ R
              /etc/systemd/system/@P@-watchdog.service \
              /etc/systemd/system/@P@-watchdog.timer \
              /var/lib/@P@-watchdog.state /var/lib/@P@-watchdog.seen \
-             /var/log/@P@-watchdog.log /opt/@P@ ; do
+             /var/log/@P@-watchdog.log /etc/logrotate.d/@P@ /opt/@P@ ; do
       [ -e "$p" ] && left="$left $p"
     done
     docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME" && left="$left container:$NAME"
@@ -1825,6 +1944,80 @@ R
     # exit apart from a refusal that follows the whole host. The check takes the flag
     # itself; its exit status is a verdict, not a failure, so it is passed through.
     /usr/local/sbin/@P@-gemini-check "${2:-}" ; exit $? ;;
+  update-image)
+    # The image is pinned by digest, which is what keeps it from changing under you —
+    # and also what keeps it from ever picking up a fix. This moves the pin on, in the
+    # open: it pulls the followed tag, shows old and new digest, and only then switches.
+    check=0; ref=""
+    for a in "${@:2}"; do
+      case "$a" in --check) check=1 ;; -*) echo "update-image: unknown option $a" >&2; exit 1 ;; *) ref="$a" ;; esac
+    done
+    # No reference: the tag recorded in IMAGE. A reference that names a tag makes that
+    # tag the one followed from now on; one without (a bare repo or a digest) keeps the
+    # current tag when it is the same repository, :latest otherwise.
+    [ -n "$ref" ] || ref="$(img_repo "$IMAGE"):$(img_tag "$IMAGE")"
+    printf '%s\n' "$ref" | grep -qxE '[A-Za-z0-9._/:@-]+' || { echo "update-image: '$ref' is not an image reference" >&2; exit 1; }
+    repo="$(img_repo "$ref")"
+    if img_tagged "$ref"; then tag="$(img_tag "$ref")"
+    elif [ "$repo" = "$(img_repo "$IMAGE")" ]; then tag="$(img_tag "$IMAGE")"
+    else tag=latest; fi
+    [ "$check" = 1 ] || take_lock
+    # Read before the pull: when IMAGE is an unpinned tag, the pull moves it, and the
+    # "current" digest read afterwards would already be the new one.
+    cur="$(img_digest "$IMAGE")"
+    if [ -z "$cur" ]; then
+      cur="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" 2>/dev/null | head -1)"
+      cur="${cur#*@}"
+    fi
+    if [ -n "$(img_digest "$ref")" ]; then pull="$(img_canon "$ref")"; else pull="$repo:$tag"; fi
+    echo "pulling   : $pull"
+    docker pull -q "$pull" >/dev/null || { echo "update-image: pull failed" >&2; exit 1; }
+    d="$(img_digest "$ref")"
+    if [ -z "$d" ]; then
+      d="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$pull" 2>/dev/null \
+           | grep -F "$repo@" | head -1)"
+      d="${d#*@}"
+    fi
+    [ -n "$d" ] || { echo "update-image: $ref has no registry digest" >&2; exit 1; }
+    new="$repo:$tag@$d"
+    echo "current   : $IMAGE"
+    if [ "$d" = "$cur" ]; then
+      # Same build; only the followed tag may have changed, which needs no restart.
+      if [ "$check" = 0 ] && [ "$new" != "$IMAGE" ]; then
+        sed -i "s|^IMAGE=.*|IMAGE=$new|" /etc/default/@P@
+        [ "$(img_repo "$IMAGE"):$(img_tag "$IMAGE")" = "$repo:$tag" ] \
+          || echo "following : $repo:$tag from now on"
+      fi
+      echo "up to date: $new"; exit 0
+    fi
+    echo "available : $new"
+    [ "$check" = 1 ] && exit 0
+    old="$IMAGE"
+    sed -i "s|^IMAGE=.*|IMAGE=$new|" /etc/default/@P@
+    IMAGE="$new"
+    [ "$(img_repo "$old"):$(img_tag "$old")" = "$repo:$tag" ] || echo "following : $repo:$tag from now on"
+    echo "switching — the tunnel restarts, live connections drop"
+    systemctl restart @P@.service; sleep 45
+    # The old image is the rollback: it is removed only once the new build has carried a
+    # request. Otherwise the pin goes back and the old build runs again, so a broken
+    # release costs one restart instead of a dead tunnel and a re-pull by digest.
+    ok=0
+    for _ in 1 2 3; do
+      [ "$(curl -s -o /dev/null --max-time 20 "${S[@]}" -w '%{http_code}' \
+            https://www.gstatic.com/generate_204 2>/dev/null)" = 204 ] && { ok=1; break; }
+      sleep 15
+    done
+    if [ "$ok" = 0 ]; then
+      echo "update-image: the new build carries no traffic — rolling back to $old" >&2
+      sed -i "s|^IMAGE=.*|IMAGE=$old|" /etc/default/@P@
+      IMAGE="$old"
+      systemctl restart @P@.service; sleep 45
+      status; exit 1
+    fi
+    # Only a pinned reference is removed: an unpinned tag may by now name the image
+    # just switched to.
+    [ -n "$(img_digest "$old")" ] && rm_image "$old" && echo "removed   : $(img_canon "$old")"
+    status ;;
   *) echo "usage: @P@ {status|verify|routing|rotate|region <CC>|pool '<CC CC …>'|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
 esac
 CLI
