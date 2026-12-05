@@ -807,6 +807,10 @@ METRICS_DIR='$METRICS_DIR'
 # so a slow tunnel always gets two checks. A cooldown could only delay a rotation, never
 # prevent one, and the exit it held was a known-bad one.
 FAIL_THRESHOLD=2
+# Gemini checks in a row that settle nothing (neither a reply nor a refusal) before one
+# alert says refusals are not being detected. 18 = three hours at the five-minute timer.
+# It does not rotate: an inconclusive check is never grounds for one.
+GEMINI_STALE_CHECKS=18
 # Countries to rotate through, space separated; empty keeps rotations inside
 # EGRESS_REGION. A retry then draws on another country's servers.
 REGION_POOL='$REGION_POOL'
@@ -1128,8 +1132,23 @@ case " $errs " in
 esac
 where="$(grep -oE '\\"[^"\\]+\\",\\"SWML_DESCRIPTION' "$d/out" 2>/dev/null | head -1 | cut -d'"' -f2 | tr -d '\\')"
 [ -n "$where" ] && { echo "ok — Gemini replies, and places this exit in $where"; exit 0; }
+# A reply is a response candidate ("rc_…") carrying text. Upstream asks for a place as
+# well, but Gemini does not name one everywhere: measured from a US datacenter on
+# 2026-11-05, it answered "Hello! How can I help you today?" with no place, run after
+# run — a served exit that a place rule calls inconclusive for good. A frame that is not
+# a reply (the conversation's ids, its title) still settles nothing. The reply's head
+# goes into the line, so an answer that is itself an error reads as one.
+said="$(grep -oE 'rc_[0-9a-f]+\\",\\[\\"[^"\\]{1,60}' "$d/out" 2>/dev/null | tail -1 | sed 's/.*\[\\"//')"
+# A reply that reads like a refusal in words is not counted as served: Gemini's refusal
+# is error 1060, and a worded one is a form this check does not know, so it settles
+# nothing — and leaves the stale-check alert armed — rather than passing as ok.
+case "$(printf '%s' "$said" | tr '[:upper:]' '[:lower:]')" in
+  *"not available"*|*"available in your"*|*unavailable*|*"your region"*|*"your country"*)
+    echo "inconclusive (a reply that reads like a refusal: \"$said…\")"; exit 2 ;;
+esac
+[ -n "$said" ] && { echo "ok — Gemini replies (\"$said…\"), naming no place"; exit 0; }
 if grep -q '"wrb.fr",null,"\[' "$d/out" 2>/dev/null; then
-  echo "inconclusive (an answer without a place${errs:+, error ${errs% }})"; exit 2
+  echo "inconclusive (an answer without a reply${errs:+, error ${errs% }})"; exit 2
 fi
 # A message Google sends to its captcha gets a 302 page in place of an answer. Without
 # IMPERSONATE_GEMINI it went by plain curl, and a captcha for curl's handshake says nothing about
@@ -1345,7 +1364,17 @@ log_tunnels() {
 }
 
 fails=0; tunnel=""
+gem_streak=0; gem_stale_seen=0
 [ -r "$STATE" ] && . "$STATE"
+# The state file is sourced: hold each value to the form this script writes, or start over.
+[[ "${fails:-0}" =~ ^[0-9]{1,6}$ ]] || fails=0
+[[ "${gem_streak:-0}" =~ ^[0-9]{1,6}$ ]] || gem_streak=0
+case "${gem_stale_seen:-0}" in 0|1) ;; *) gem_stale_seen=0 ;; esac
+# A check that settles nothing for three hours is itself a fault: upstream's check once
+# stopped working for days when Gemini changed the frame of its refusal, every refusal
+# read as "inconclusive", and nothing rotated. One alert per run of them.
+[[ "${GEMINI_STALE_CHECKS:-}" =~ ^[0-9]{1,4}$ ]] && [ "$((10#${GEMINI_STALE_CHECKS}))" -ge 1 ] \
+  && GEMINI_STALE_CHECKS=$((10#${GEMINI_STALE_CHECKS})) || GEMINI_STALE_CHECKS=18
 log_tunnels
 
 # The tunnel this check is about. A restart during the check — the installer, `rotate`,
@@ -1477,6 +1506,13 @@ fi
 if [ "$alive" = 1 ] && [ "$decisive" = 0 ]; then
   gem="$(/usr/local/sbin/@P@-gemini-check)"; grc=$?
   log "gemini: $gem"
+  # 2 is "settled nothing": the answer was neither a reply nor a refusal. A long run of
+  # those means refusals are not being detected at all, not that the exit is fine.
+  if [ "$grc" = 2 ]; then
+    gem_streak=$(( gem_streak + 1 ))
+  else
+    gem_streak=0; gem_stale_seen=0
+  fi
   if [ "$grc" = 1 ]; then
     decisive=1
     reason="gemini-refused (error 1060 — one refusal is decisive)${reason:+; also $reason}"
@@ -1490,8 +1526,17 @@ if [ "$alive" = 1 ] && [ "$decisive" = 0 ]; then
 fi
 
 if [ "$started" != "$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-@P@}" 2>/dev/null)" ]; then
+  printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
+    "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$STATE"
   log "check not judged: the tunnel restarted during it${reason:+ (it read: $reason)}"
   exit 0
+fi
+
+if [ "${gem_streak:-0}" -ge "${GEMINI_STALE_CHECKS}" ] && [ "$gem_stale_seen" = 0 ]; then
+  gem_stale_seen=1
+  log "gemini: settled nothing for $gem_streak checks in a row (last: $gem) — refusals are not being detected"
+  notify "the Gemini check has settled nothing for $gem_streak checks in a row (last: $gem). Refusals are not being detected: Google may have changed its answer, or Gemini fails for this host. Compare: @P@ gemini --direct" \
+         "Проверка Gemini $gem_streak раз подряд ничего не решила (последний ответ: $gem). Отказы могут не распознаваться: возможно, Google изменил ответ либо Gemini недоступен для этой ноды. Для сравнения: @P@ gemini --direct"
 fi
 
 if [ -z "$reason" ]; then
@@ -1578,7 +1623,8 @@ fi
 
 # Recorded against the tunnel this check judged: after a rotation it is the old one, so
 # the next check finds a different tunnel and starts from zero.
-printf "fails=%s\ntunnel=%s\n" "$fails" "$started" > "$STATE"
+printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
+  "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$STATE"
 WD
 chmod 755 "/usr/local/sbin/$P-watchdog"
 touch "/var/log/$P-watchdog.log"
