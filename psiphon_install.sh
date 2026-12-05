@@ -1652,6 +1652,130 @@ case "${1:-status}" in
     fi
     notify "test alert from @P@ on $(hostname)" "тестовое сообщение от @P@ с $(hostname)"
     echo "sent to chat ${TG_CHAT}${TG_THREAD:+ / topic $TG_THREAD} in ${TG_LANG:-en}; check the chat" ;;
+  verify)
+    rc=0
+    # Every listener on the port is judged, not the first one ss happens to print: a
+    # second one on a wildcard is exactly the case this command exists to catch. The
+    # HTTP proxy is checked too — unauthenticated, it is as open a proxy as the SOCKS.
+    check_port() {
+      local port="$1" what="$2" required="$3" l a found=0
+      while IFS= read -r l; do
+        [ -n "$l" ] || continue
+        found=1
+        echo "listener  : $l   ($what)"
+        a="${l%:*}"; a="${a#[}"; a="${a%]}"; a="${a%%%*}"
+        case "$a" in
+          0.0.0.0|'*'|::|'')
+            echo "  !! WILDCARD BIND — this is an OPEN ${what} PROXY, reachable from the"
+            echo "     internet by anyone who scans port ${port}. Re-run the installer"
+            echo "     with --bind-loopback, or fix BIND in /etc/default/@P@."
+            rc=1 ;;
+          127.*|::1)
+            echo "            ok — loopback, reachable only from this host" ;;
+          10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|169.254.*|f[cd]*|fe[89ab]*)
+            echo "            ok — private address, not routable from the internet;"
+            echo "            anything on that network (containers on the bridge) reaches it" ;;
+          *)
+            echo "  !! PUBLIC ADDRESS $a — reachable from the internet unless a firewall"
+            echo "     stops it. If that is intended, the access control is yours; otherwise"
+            echo "     re-run the installer with --bind-loopback."
+            rc=1 ;;
+        esac
+      done <<EOF
+$(ss -tlnH 2>/dev/null | awk -v p=":${port}\$" '$4 ~ p {print $4}')
+EOF
+      if [ "$found" = 0 ]; then
+        if [ "$required" = 1 ]; then
+          echo "listener  : MISSING — nothing listens on ${port} ($what)"; rc=1
+        else
+          echo "listener  : nothing listens on ${port} ($what)"
+        fi
+      fi
+    }
+    echo "configured: ${BIND}:${SOCKS_PORT}"
+    check_port "$SOCKS_PORT" SOCKS5 1
+    [ "$PUBLISH_HTTP" = 1 ] && check_port "$HTTP_PORT" HTTP 0
+    # The packet path is a second way in to the same tunnel. It is not required — the
+    # SOCKS5 alone carries traffic — but a device that is gone means an outbound that
+    # dials an address nothing answers on.
+    if ip link show "$TUN_DEV" >/dev/null 2>&1; then
+      echo "packet    : ${TUN_DEV} ${TUN_ADDR} up, rule pref ${TUN_TABLE:-?}"
+    else
+      echo "packet    : ${TUN_DEV} MISSING — the packet path is down; the SOCKS5 still works"
+    fi
+    ip="$(curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || true)"
+    if [ -n "$ip" ]; then echo "socks     : works, exit $ip"; else echo "socks     : NOT WORKING"; rc=1; fi
+    echo
+    echo "Now confirm it from ANOTHER machine — this one cannot answer the question:"
+    echo
+    echo "    curl --max-time 20 --socks5-hostname <this-host>:${SOCKS_PORT} https://api.ipify.org"
+    echo
+    echo "It must fail. Do not judge this with 'nc -z' or any TCP-connect probe:"
+    echo "some providers tarpit every port and complete the TCP handshake for ports"
+    echo "nothing listens on, so nc reports 'open' for a port that is closed — and"
+    echo "would report the same for a port that is genuinely exposed. Only a real"
+    echo "SOCKS handshake tells the two apart."
+    exit $rc ;;
+  routing)
+    cat <<R
+Paste into the panel's config profile (Remnawave: Config Profiles -> your profile).
+
+OUTBOUND — the SOCKS5 (TCP only), alongside the existing DIRECT / BLOCK:
+
+    { "tag": "$OUT_TAG", "protocol": "socks",
+      "settings": { "address": "$BIND", "port": $SOCKS_PORT } }
+
+OUTBOUND — the packet path. It carries UDP and holds a connection open while it is
+idle; the SOCKS5 does neither (Psiphon's server cuts an idle SOCKS connection after
+30 s). It needs xray in the host's network namespace — the tun address exists only
+there:
+
+    { "tag": "$TUN_TAG", "protocol": "freedom", "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } } }
+
+Both leave from the same exit address.
+
+RULES — order matters, first match wins. WITH the packet path, UDP goes through it
+and needs no blocking:
+
+    { "type": "field", "protocol": ["bittorrent"], "outboundTag": "BLOCK" },
+    { "type": "field", "network": "udp", "port": "53", "outboundTag": "DIRECT" },
+    { "type": "field", "network": "udp", "outboundTag": "$TUN_TAG" },
+    { "type": "field", "network": "tcp", "outboundTag": "$OUT_TAG" }
+
+WITHOUT it — SOCKS only — the two UDP lines are not optional. That SOCKS is TCP-only:
+psiphon answers UDP ASSOCIATE with REP=7 COMMAND NOT SUPPORTED. Send UDP at it and DNS
+dies with everything else; leave UDP DIRECT and QUIC/HTTP3 keeps succeeding outside the
+tunnel, so a large share of traffic ignores it. Blocking UDP makes clients fall back to
+TCP, which is the path that works. DNS is the one exception and goes DIRECT:
+
+    { "type": "field", "protocol": ["bittorrent"], "outboundTag": "BLOCK" },
+    { "type": "field", "network": "udp", "port": "53", "outboundTag": "DIRECT" },
+    { "type": "field", "network": "udp", "outboundTag": "BLOCK" },
+    { "type": "field", "network": "tcp", "outboundTag": "$OUT_TAG" }
+
+To tunnel only some destinations, keep the first two rules and scope the rest to one
+list — the UDP rule included, or QUIC to those names keeps leaving outside the tunnel:
+
+    { "type": "field", "network": "udp", "outboundTag": "$TUN_TAG",
+      "domain": ["geosite:google-gemini"] },
+    { "type": "field", "network": "tcp", "outboundTag": "$OUT_TAG",
+      "domain": ["geosite:google-gemini"] }
+
+Prefer the geosite category to a hand-written list of names. A service is more hosts
+than its front page: Gemini's chat goes to geminiweb-pa.clients6.google.com, the
+Android app to robinfrontend-pa / proactivebackend-pa / geller-pa.googleapis.com, and a
+list naming gemini.google.com alone tunnels the page while the conversation leaves
+directly from the node — two addresses for one session. Domain rules need sniffing on
+the inbound (destOverride http, tls, quic).
+
+Whatever you tunnel, list its front page in PROBE_URLS (--probe-urls) so the watchdog
+notices when that service, rather than the tunnel, refuses the exit.
+
+Nothing here is applied for you: the panel owns the node's xray config, and a config
+written on the node is overwritten on the next sync.
+R
+    ;;
   uninstall)
     systemctl disable --now @P@-watchdog.timer @P@-watchdog.service \
                             @P@.service >/dev/null 2>&1
@@ -1696,7 +1820,12 @@ case "${1:-status}" in
       && echo "note: image $IMAGE kept, something else on this host references it"
     [ -n "$left" ] && { echo "removed, but these remain:$left" >&2; exit 1; }
     echo "removed: units, container, image, packet path, config, state, log — and this CLI itself" ;;
-  *) echo "usage: @P@ {status|rotate|region <CC>|pool '<CC CC …>'|speed|logs [n]|watchdog [n]|uninstall}" ;;
+  gemini)
+    # --direct asks from the host's own address instead of the exit: it tells a burned
+    # exit apart from a refusal that follows the whole host. The check takes the flag
+    # itself; its exit status is a verdict, not a failure, so it is passed through.
+    /usr/local/sbin/@P@-gemini-check "${2:-}" ; exit $? ;;
+  *) echo "usage: @P@ {status|verify|routing|rotate|region <CC>|pool '<CC CC …>'|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
 esac
 CLI
 chmod 755 "/usr/local/sbin/$P"
