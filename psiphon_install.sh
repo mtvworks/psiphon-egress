@@ -829,7 +829,8 @@ fi
 
 # Unquoted heredoc, for the values — so nothing below may contain a backtick or a
 # dollar sign that is not meant to expand.
-cat > "$ENVF" <<EOF
+env_tmp="$(mktemp "$ENVF.tmp.XXXXXX")"
+cat > "$env_tmp" <<EOF
 # $P — written by psiphon_install.sh $VERSION
 #
 # NOTE: this file is sourced by the shell, so any value containing spaces MUST be
@@ -926,7 +927,8 @@ IMPERSONATE_YOUTUBE=$IMPERSONATE_YOUTUBE
 # --no-impersonate-gemini. curl-impersonate is installed while either of the two is on.
 IMPERSONATE_GEMINI=$IMPERSONATE_GEMINI
 EOF
-chmod 600 "$ENVF"
+chmod 600 "$env_tmp"
+mv -f "$env_tmp" "$ENVF"
 
 # Before 1.4 a docker-proxy could outlive the container and hold a published port, and a
 # pre-start sweeper cleared it. Nothing is published now; the sweeper goes.
@@ -1435,7 +1437,15 @@ log_tunnels() {
              | while read -r ts proto; do
                  printf '%s %s %s\n' "$(date -d "$ts" +%s%N 2>/dev/null || echo 0)" "$proto" "$ts"
                done | sort -n)
-  printf '%s\n' "$max" > "$SEEN"
+  seen_tmp="$(mktemp "${SEEN}.tmp.XXXXXX")" && printf '%s\n' "$max" > "$seen_tmp" && mv -f "$seen_tmp" "$SEEN"
+}
+
+save_state() {
+  local st_tmp
+  st_tmp="$(mktemp "${STATE}.tmp.XXXXXX")"
+  printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
+    "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$st_tmp"
+  mv -f "$st_tmp" "$STATE"
 }
 
 fails=0; tunnel=""
@@ -1602,8 +1612,7 @@ if [ "$alive" = 1 ] && [ "$decisive" = 0 ]; then
 fi
 
 if [ "$started" != "$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-@P@}" 2>/dev/null)" ]; then
-  printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
-    "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$STATE"
+  save_state
   log "check not judged: the tunnel restarted during it${reason:+ (it read: $reason)}"
   exit 0
 fi
@@ -1699,8 +1708,7 @@ fi
 
 # Recorded against the tunnel this check judged: after a rotation it is the old one, so
 # the next check finds a different tunnel and starts from zero.
-printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
-  "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$STATE"
+save_state
 WD
 chmod 755 "/usr/local/sbin/$P-watchdog"
 touch "/var/log/$P-watchdog.log"
