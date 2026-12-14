@@ -80,3 +80,28 @@ STUB
   [[ "$output" == *"socks     : works"* ]] || fail "the SOCKS handshake was not reported"
   [[ "$output" == *"packet    :"* ]] || fail "no packet-path line"
 }
+
+@test "routing --country-exit prints single-tunnel JSON" {
+  run bash "$ROOT/CLI.sh" routing --country-exit --inbound VLESS-XHTTP-PS-DE
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.outbounds[0].tag == "psiphon-tun"' >/dev/null
+  echo "$output" | jq -e '.routing.rules[0].inboundTag[0] == "VLESS-XHTTP-PS-DE"' >/dev/null
+  echo "$output" | jq -e '.routing.rules[0].outboundTag == "psiphon-tun"' >/dev/null
+}
+
+@test "routing --country-exit --failover prints burstObservatory and sticky balancer JSON" {
+  run bash "$ROOT/CLI.sh" routing --country-exit --failover 6 --inbound VLESS-XHTTP-PS-US
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.outbounds | length == 2' >/dev/null
+  echo "$output" | jq -e '.outbounds[1].tag == "psiphon-tun-6" and .outbounds[1].sendThrough == "10.9.6.2"' >/dev/null
+  echo "$output" | jq -e '.burstObservatory.subjectSelector == ["psiphon-tun", "psiphon-tun-6"]' >/dev/null
+  echo "$output" | jq -e '.routing.balancers[0].tag == "BAL_PS_DE" and .routing.balancers[0].fallbackTag == "psiphon-tun-6"' >/dev/null
+  echo "$output" | jq -e '.routing.rules[0].balancerTag == "BAL_PS_DE"' >/dev/null
+}
+
+@test "routing --country-exit --failover rejects invalid or self instance" {
+  run bash "$ROOT/CLI.sh" routing --country-exit --failover 1
+  [ "$status" -ne 0 ]
+  run bash "$ROOT/CLI.sh" routing --country-exit --failover 0
+  [ "$status" -ne 0 ]
+}

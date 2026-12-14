@@ -85,14 +85,14 @@ ok()   { echo "ok: $*"; }
 
 echo "== a first install"
 bash psiphon_install.sh --no-http --bind-loopback --device-region DE --region DE \
-  --tg-token 123:abc --tg-chat 42 --tg-lang ru --memory 256m --pids-limit 128 \
+  --tg-token 123:abc --tg-chat 42 --tg-lang ru --tg-alerts failures --min-throughput 500 --memory 256m --pids-limit 128 \
   --probe-urls 'https://gemini.google.com/app' --metrics-dir "$WORK/metrics" \
   > "$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; fail "the installer exited non-zero"; }
 ok "installer exited 0"
 
 [ -r "$ENVF" ] || fail "no env file"
 for k in IMAGE MEM_LIMIT=256m PIDS_LIMIT=128 LOG_MAX_SIZE TG_TOKEN TG_CHAT \
-         TG_LANG=ru PROBE_URLS METRICS_DIR TUN_DEV TUN_ADDR TUN_TABLE GEMINI_STALE_CHECKS \
+         TG_LANG=ru TG_ALERTS=failures MIN_THROUGHPUT_KBPS=500 PROBE_URLS METRICS_DIR TUN_DEV TUN_ADDR TUN_TABLE GEMINI_STALE_CHECKS \
          TUN_TAG OUT_TAG; do
   grep -q "^$k" "$ENVF" || fail "env file has no $k"
 done
@@ -161,8 +161,19 @@ ok "a pinned region survives a reinstall with no --region"
 
 grep -q '^MEM_LIMIT=256m' "$ENVF" || fail "the memory ceiling was not kept"
 grep -q '^TG_LANG=ru' "$ENVF" || fail "the alert language was not kept"
+grep -q '^TG_ALERTS=failures' "$ENVF" || fail "TG_ALERTS was not kept"
+grep -q '^MIN_THROUGHPUT_KBPS=500' "$ENVF" || fail "MIN_THROUGHPUT_KBPS was not kept"
 grep -q '^PROBE_URLS=.https://gemini' "$ENVF" || fail "the probe list was not kept"
 ok "ceilings, alerts and probes survive a reinstall"
+
+echo "== reuse_impersonate hardlink for a second instance"
+bash psiphon_install.sh --instance 2 --no-http --bind-loopback --device-region DE --region US \
+  --impersonate-gemini --no-watchdog > "$WORK/inst2.log" 2>&1 \
+  || { cat "$WORK/inst2.log"; fail "instance 2 install failed"; }
+[ "$(stat -c %i /opt/$P/curl-impersonate/curl-impersonate)" = "$(stat -c %i /opt/$P-2/curl-impersonate/curl-impersonate)" ] \
+  || fail "instance 2 did not hardlink curl-impersonate"
+bash /usr/local/sbin/$P-2 uninstall >/dev/null 2>&1 || fail "instance 2 uninstall failed"
+ok "second instance reuses curl-impersonate via hardlink"
 
 echo "== uninstall"
 bash /usr/local/sbin/$P uninstall > "$WORK/uninstall.log" 2>&1 \

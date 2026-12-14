@@ -157,3 +157,45 @@ G
   run bash "$ROOT/WD.sh"
   [ "$(grep -c 'settled nothing for' "$ROOT/var/log/vps-psiphon-watchdog.log")" -eq 1 ]
 }
+
+@test "TG_ALERTS=failures suppresses routine rotation alerts but still alerts when dead or stale" {
+  export FAKE_PROBE_CODE=403
+  sed -i.bak "s/^TG_TOKEN=.*/TG_TOKEN='123:abc'/; s/^TG_CHAT=.*/TG_CHAT='42'/" "$ROOT/etc/default/vps-psiphon"
+  printf 'TG_ALERTS=failures\n' >> "$ROOT/etc/default/vps-psiphon"
+  cat > "$ROOT/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+stdin="$(cat)"
+url=""; data=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --data-urlencode) data="${args[i+1]} " ;;
+    http://*|https://*) url="${args[i]}" ;;
+  esac
+done
+case "$stdin $url" in
+  *api.telegram.org*) printf '%s\n' "$data" >> "$ROOT/alerts.log"; exit 0 ;;
+  *gstatic.com/generate_204*) echo "204 0.10" ;;
+  *youtube.com/watch*) echo "2048 200" ;;
+  *youtube.com*) echo '{"GL":"DE"}' > /dev/null; echo "2048000 200" ;;
+  *api.ipify.org*) [ "${FAKE_IPIFY_FAIL:-0}" = 1 ] && exit 7; echo "${FAKE_IP:-203.0.113.9}" ;;
+  *dl.google.com*) echo "206 4194304 0.20 0.60" ;;
+  *) echo "403" ;;
+esac
+exit 0
+STUB
+  chmod +x "$ROOT/bin/curl"
+
+  # Healthy rotation (new IP returned): logged, no Telegram alert.
+  run bash "$ROOT/WD.sh"
+  [ "$status" -eq 0 ]
+  grep -q 'rotated:' "$ROOT/var/log/vps-psiphon-watchdog.log"
+  [ ! -f "$ROOT/alerts.log" ]
+
+  # Failed rotation (new tunnel does not answer -> ipify fails): Telegram alert is sent.
+  export FAKE_IPIFY_FAIL=1
+  run bash "$ROOT/WD.sh"
+  [ "$status" -eq 0 ]
+  [ -f "$ROOT/alerts.log" ]
+  grep -q 'does not answer yet' "$ROOT/alerts.log"
+}

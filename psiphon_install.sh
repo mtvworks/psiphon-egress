@@ -77,6 +77,7 @@ TG_TOKEN=""; TG_TOKEN_SET=0; TG_CHAT=""; TG_CHAT_SET=0
 # Optional forum topic (message_thread_id) inside TG_CHAT; empty = the chat itself.
 TG_THREAD=""; TG_THREAD_SET=0
 TG_LANG=en; TG_LANG_SET=0
+TG_ALERTS=all; TG_ALERTS_SET=0
 # The token may come from the environment instead of --tg-token, so it stays out of
 # `ps` and the shell history: VPSPSI_TG_TOKEN=... bash psiphon_install.sh --tg-chat ...
 if [ -n "${VPSPSI_TG_TOKEN+x}" ]; then TG_TOKEN="$VPSPSI_TG_TOKEN"; TG_TOKEN_SET=1; fi
@@ -94,6 +95,7 @@ METRICS_DIR_DEFAULT=/var/lib/node_exporter/textfile_collector
 DENY_REGIONS_DEFAULT="RU BY IR SY CU KP CN VE"
 DENY_REGIONS=""; DENY_REGIONS_SET=0
 BULK_TEST_MB=""; BULK_TEST_SET=0
+MIN_THROUGHPUT_KBPS=""; MIN_THROUGHPUT_SET=0
 TUNNEL_POOL=""; TUNNEL_POOL_SET=0
 IMPERSONATE_YOUTUBE=0; IMPERSONATE_YOUTUBE_SET=0
 IMPERSONATE_GEMINI=0; IMPERSONATE_GEMINI_SET=0
@@ -129,7 +131,8 @@ psiphon_install.sh $VERSION [options]
   --deny-regions 'CC…' countries the exit must never be in, space or comma
                        separated. Default: RU BY IR SY CU KP CN VE. Checked in
                        every mode, before anything else. Empty disables it.
-  --bulk-test-mb N     size of the watchdog's throughput download, MB, default 4:
+  --min-throughput N   minimum throughput floor in KB/s, default 800 (0 disables)
+  --tunnel-pool N      legacy: keep N tunnels open at once (1-32)
                        about 35 GB a month through the tunnel. 0 judges the rate
                        of the YouTube page instead, at no extra traffic — for a
                        host with metered or scarce traffic. Remembered across
@@ -185,6 +188,9 @@ psiphon_install.sh $VERSION [options]
   --tg-thread ID       forum topic inside that chat (message_thread_id)
   --tg-lang en|ru      language of the alert texts, default en. The watchdog log and the
                        metrics stay in English either way. Remembered across reinstalls
+  --tg-alerts MODE     when to send Telegram alerts: all (default, every rotation) or
+                       failures (only when the new tunnel fails to come up or the Gemini
+                       check settles nothing). Remembered across reinstalls
   --probe-urls 'URL…'  services the exit is for, space separated, fetched through the
                        tunnel on every check: a 403 or 451 from any of them rotates at
                        once. Default https://gemini.google.com/app, '' turns it off.
@@ -216,6 +222,9 @@ while [ $# -gt 0 ]; do
     --bulk-test-mb)
       case "${2:-}" in ''|*[!0-9]*) echo "--bulk-test-mb takes a whole number of MB" >&2; exit 1 ;; esac
       BULK_TEST_MB="$2"; BULK_TEST_SET=1; shift 2 ;;
+    --min-throughput)
+      case "${2:-}" in ''|*[!0-9]*) echo "--min-throughput takes a whole number of KB/s (0 disables)" >&2; exit 1 ;; esac
+      MIN_THROUGHPUT_KBPS="$2"; MIN_THROUGHPUT_SET=1; shift 2 ;;
     --tunnel-pool)
       case "${2:-}" in [1-9]|[12][0-9]|3[0-2]) ;; *) echo "--tunnel-pool takes a number from 1 to 32" >&2; exit 1 ;; esac
       TUNNEL_POOL="$2"; TUNNEL_POOL_SET=1; shift 2 ;;
@@ -234,6 +243,7 @@ while [ $# -gt 0 ]; do
     --tg-chat)       TG_CHAT="${2:-}";  TG_CHAT_SET=1;  shift 2 ;;
     --tg-thread)     TG_THREAD="${2:-}"; TG_THREAD_SET=1; shift 2 ;;
     --tg-lang)       TG_LANG="${2:-}";   TG_LANG_SET=1;   shift 2 ;;
+    --tg-alerts)     TG_ALERTS="${2:-}"; TG_ALERTS_SET=1; shift 2 ;;
     --probe-urls)    PROBE_URLS="${2:-}"; PROBE_URLS_SET=1; shift 2 ;;
     --metrics-dir)   METRICS_DIR="${2:-}"; METRICS_DIR_SET=1; shift 2 ;;
     --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
@@ -319,6 +329,8 @@ check_alerts() {
     || die "--tg-thread: expected a numeric topic id"
   [ -n "$TG_LANG" ] || TG_LANG=en   # an env file written before the switch has no TG_LANG
   case "$TG_LANG" in en|ru) ;; *) die "--tg-lang: expected en or ru" ;; esac
+  [ -n "$TG_ALERTS" ] || TG_ALERTS=all
+  case "$TG_ALERTS" in all|failures) ;; *) die "--tg-alerts: expected all or failures" ;; esac
   if [ -n "$TG_TOKEN" ] && [ -z "$TG_CHAT" ];  then die "--tg-token: give --tg-chat too"; fi
   if [ -n "$TG_CHAT" ]  && [ -z "$TG_TOKEN" ]; then die "--tg-chat: give --tg-token too"; fi
 }
@@ -520,6 +532,9 @@ if [ -r "$ENVF" ]; then
   if [ "$TG_LANG_SET" = 0 ]; then
     V="$(sed -n 's/^TG_LANG=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_LANG="$V"
   fi
+  if [ "$TG_ALERTS_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_ALERTS=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_ALERTS="$V"
+  fi
   # A list stored by hand (an extra service that started refusing) must survive a
   # reinstall; '' stored on purpose stays '' and is not replaced by the default.
   if [ "$PROBE_URLS_SET" = 0 ] && grep -q '^PROBE_URLS=' "$ENVF"; then
@@ -714,16 +729,40 @@ impersonate_install() {
   fi
   echo "$why; the pinned $CI_PIN failed too: $out"; return 1
 }
+reuse_impersonate() {
+  local peer n
+  [ ! -e "$CI_DIR" ] || return 1
+  for peer in /opt/vps-psiphon*/curl-impersonate; do
+    [ -d "$peer" ] && [ ! -L "$peer" ] || continue
+    [ "$peer" != "$CI_DIR" ] || continue
+    [ "$(stat -c '%u' "$peer" 2>/dev/null || echo -1)" = 0 ] || continue
+    [ -x "$peer/curl-impersonate" ] || continue
+    n=""
+    for f in "$peer"/curl_chrome*; do [ -x "$f" ] && { n="$f"; break; }; done
+    [ -n "$n" ] || continue
+    mkdir -p "/opt/$P"
+    if cp -al "$peer" "$CI_DIR" 2>/dev/null; then
+      echo "reused $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build) via hardlink from $peer"
+      return 0
+    fi
+    rm -rf "${CI_DIR:?}"
+  done
+  return 1
+}
 if [ "$IMPERSONATE_YOUTUBE" = 1 ] || [ "$IMPERSONATE_GEMINI" = 1 ]; then
-  say "fetching curl-impersonate"
-  if CI_MSG="$(impersonate_install)"; then
+  if CI_MSG="$(reuse_impersonate)"; then
     say "curl-impersonate $CI_MSG"
-  elif [ -x "$CI_DIR/curl-impersonate" ]; then
-    say "!! curl-impersonate: $CI_MSG — keeping the installed $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build)"
   else
-    die "curl-impersonate: $CI_MSG.
+    say "fetching curl-impersonate"
+    if CI_MSG="$(impersonate_install)"; then
+      say "curl-impersonate $CI_MSG"
+    elif [ -x "$CI_DIR/curl-impersonate" ]; then
+      say "!! curl-impersonate: $CI_MSG — keeping the installed $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build)"
+    else
+      die "curl-impersonate: $CI_MSG.
        --impersonate-youtube and --impersonate-gemini need it, so nothing was
        installed. Re-run later, or run without them."
+    fi
   fi
 elif [ -e "$CI_DIR" ]; then
   rm -rf "${CI_DIR:?}"
@@ -762,6 +801,7 @@ if [ -r "$ENVF" ]; then
   OLD_REGION_POOL="$(sed -n 's/^REGION_POOL=//p' "$ENVF" | tr -d "'")"
   [ "$REGION_POOL_SET" = 1 ] || REGION_POOL="$OLD_REGION_POOL"
 fi
+[ "$MIN_THROUGHPUT_SET" = 1 ] || MIN_THROUGHPUT_KBPS="${OLD_MIN_THROUGHPUT:-800}"
 [ "$BULK_TEST_SET" = 1 ] || BULK_TEST_MB="${OLD_BULK_TEST:-4}"
 [ "$TUNNEL_POOL_SET" = 1 ] || TUNNEL_POOL="${OLD_TUNNEL_POOL:-1}"
 
@@ -822,6 +862,7 @@ TG_TOKEN='$TG_TOKEN'
 TG_CHAT='$TG_CHAT'
 TG_THREAD='$TG_THREAD'
 TG_LANG=$TG_LANG
+TG_ALERTS=$TG_ALERTS
 # Services the exit is for, fetched through the tunnel on every check. A 403 or 451 from
 # any of them rotates at once: Google refuses single Psiphon exits per service while the
 # other checks read green. '' turns it off. Space separated; quoted because it is sourced.
@@ -853,7 +894,7 @@ DENY_REGIONS='$DENY_REGIONS'
 # none would have rotated at 800, the slowest twice at 1000 — while a real collapse
 # trips it on the second check at 600 and at 1000 alike. Lower it only for a node whose
 # own history shows it cannot reach it.
-MIN_THROUGHPUT_KBPS=${OLD_MIN_THROUGHPUT:-800}
+MIN_THROUGHPUT_KBPS=$MIN_THROUGHPUT_KBPS
 # Size, MB, of the watchdog's throughput download — part of a large file on Google's own
 # download host. A busy tunnel queues: every first byte waits, seconds at times, while a
 # download that is already flowing still runs fast. A page smaller than one connection's
@@ -1605,10 +1646,10 @@ if [ "$fails" -ge "${FAIL_THRESHOLD:-2}" ] || [ "$decisive" = 1 ]; then
   # One alert per rotation, carrying the reason that caused it: an alert that only says
   # "rotated" is not worth sending, and the log already has the detail. A rotation that
   # did not bring the tunnel back is the case worth waking up for.
-  if [ "$new" = "?" ]; then
+  if [ -z "$new" ] || [ "$new" = "?" ]; then
     notify "rotated away from $old (${reason:-?}) — and the new tunnel does not answer yet" \
            "ротация с $old (${reason:-?}) — новый туннель пока не отвечает"
-  else
+  elif [ "${TG_ALERTS:-all}" != "failures" ]; then
     notify "rotated $old -> $new${moved:+, region $moved} (${reason:-?})" \
            "ротация $old -> $new${moved:+, регион $moved} ($(tg_reason_ru "${reason:-?}"))"
   fi
@@ -1918,6 +1959,108 @@ EOF
     echo "SOCKS handshake tells the two apart."
     exit $rc ;;
   routing)
+    country_exit=0; failover=""; inbound_tag=""
+    set -- "${@:2}"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --country-exit) country_exit=1; shift ;;
+        --failover)
+          failover="${2:-}"
+          case "$failover" in
+            [1-9]|[1-9][0-9]) ;;
+            *) echo "routing: --failover takes an instance number 1-99" >&2; exit 1 ;;
+          esac
+          shift 2 ;;
+        --inbound)
+          inbound_tag="${2:-}"
+          printf '%s\n' "$inbound_tag" | grep -qxE '[A-Za-z0-9._-]+' \
+            || { echo "routing: --inbound must be a valid tag ([A-Za-z0-9._-]+)" >&2; exit 1; }
+          shift 2 ;;
+        *) echo "routing: unknown option $1" >&2; exit 1 ;;
+      esac
+    done
+    if [ "$country_exit" = 1 ]; then
+      cc="${EGRESS_REGION:-EXIT}"
+      [ -n "$inbound_tag" ] || inbound_tag="VLESS-XHTTP-PS-${cc}"
+      if [ -n "$failover" ]; then
+        cur_inst="${TUN_ADDR#10.9.}"; cur_inst="${cur_inst%.2}"
+        [ "$failover" != "$cur_inst" ] || { echo "routing: --failover $failover cannot match this instance ($cur_inst)" >&2; exit 1; }
+        if [ "$failover" = 1 ]; then sb_tag="psiphon-tun"; else sb_tag="psiphon-tun-$failover"; fi
+        sb_addr="10.9.$failover.2"
+        bal_tag="BAL_PS_${cc}"
+        cat <<JSON
+{
+  "outbounds": [
+    {
+      "tag": "$TUN_TAG",
+      "protocol": "freedom",
+      "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } }
+    },
+    {
+      "tag": "$sb_tag",
+      "protocol": "freedom",
+      "sendThrough": "$sb_addr",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } }
+    }
+  ],
+  "burstObservatory": {
+    "subjectSelector": ["$TUN_TAG", "$sb_tag"],
+    "pingConfig": {
+      "destination": "https://www.gstatic.com/generate_204",
+      "interval": "15s",
+      "sampling": 3,
+      "timeout": "5s",
+      "httpMethod": "GET"
+    }
+  },
+  "routing": {
+    "balancers": [
+      {
+        "tag": "$bal_tag",
+        "selector": ["$TUN_TAG"],
+        "fallbackTag": "$sb_tag",
+        "strategy": {
+          "type": "leastLoad",
+          "settings": { "expected": 1, "maxRTT": "3s", "tolerance": 0.3 }
+        }
+      }
+    ],
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["$inbound_tag"],
+        "balancerTag": "$bal_tag"
+      }
+    ]
+  }
+}
+JSON
+      else
+        cat <<JSON
+{
+  "outbounds": [
+    {
+      "tag": "$TUN_TAG",
+      "protocol": "freedom",
+      "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["$inbound_tag"],
+        "outboundTag": "$TUN_TAG"
+      }
+    ]
+  }
+}
+JSON
+      fi
+      exit 0
+    fi
     cat <<R
 Paste into the panel's config profile (Remnawave: Config Profiles -> your profile).
 
@@ -2103,7 +2246,7 @@ R
     # just switched to.
     [ -n "$(img_digest "$old")" ] && rm_image "$old" && echo "removed   : $(img_canon "$old")"
     status ;;
-  *) echo "usage: @P@ {status|verify|routing|rotate|region <CC>|pool '<CC CC …>'|update-image [--check] [REF]|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
+  *) echo "usage: @P@ {status|verify|routing [--country-exit [--failover N] [--inbound TAG]]|rotate|region <CC>|pool '<CC CC …>'|update-image [--check] [REF]|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
 esac
 CLI
 chmod 755 "/usr/local/sbin/$P"

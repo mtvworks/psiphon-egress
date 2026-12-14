@@ -115,6 +115,8 @@ interface.
 | `--tg-chat ID` | — | chat id or `@channel` the alerts go to |
 | `--tg-thread ID` | — | forum topic inside that chat (`message_thread_id`) |
 | `--tg-lang en\|ru` | en | language of the alert texts. The watchdog log and the metrics stay in English, so the journal stays greppable either way |
+| `--tg-alerts all\|failures` | all | `all` sends an alert on every rotation; `failures` suppresses routine recovered rotations and alerts only when the new tunnel fails to answer or the Gemini check goes stale |
+| `--min-throughput N` | 800 | minimum throughput floor in KB/s (`0` disables) |
 | `--probe-urls 'URL…'` | `https://gemini.google.com/app` | services the exit is for, fetched through the tunnel on every check; a 403 or 451 from any of them rotates at once. `''` turns it off — see The services the exit is for |
 | `--metrics-dir DIR` | the collector's directory, if it exists | write Prometheus metrics for node_exporter's textfile collector after every check. `''` turns it off |
 | `--no-watchdog` | — | skip the watchdog |
@@ -496,8 +498,18 @@ every rotation — with the reason, the old and new exit, and the region step �
 when a rotation did not bring the tunnel back. Alerts go directly, never through the
 tunnel: an alert about a dead tunnel must not depend on it. The token is written into
 `/etc/default/vps-psiphon` at mode 0600 and reaches curl through its config on stdin, so
-it is never in `ps`. `--tg-lang ru` sends the texts in Russian; the journal and the
+it is never in `ps`. `--tg-lang ru` sends the texts in Russian; `--tg-alerts failures` keeps only real failures (new tunnel unanswered or Gemini check stale) out of Telegram while keeping every rotation in the log; the journal and the
 metrics stay in English. `vps-psiphon notify-test` checks the setup.
+
+### Dedicated country exits and active-passive failover
+
+For nodes that expose separate egress countries in a subscription (with optional 1+1 active-passive failover via Xray `burstObservatory` and `leastLoad` balancer), use `country_exit.sh`:
+
+```bash
+bash country_exit.sh --region US --primary 2 --standby 6 --tg-alerts failures
+```
+
+Additional instances on the same host reuse `/opt/vps-psiphon*/curl-impersonate` via hardlinks (`cp -al`, zero extra disk space). You can also print the Xray routing JSON directly with `vps-psiphon-2 routing --country-exit --failover 6 --inbound VLESS-XHTTP-PS-US`.
 
 ### The services the exit is for
 

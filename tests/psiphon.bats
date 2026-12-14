@@ -22,6 +22,8 @@ load helpers
   [[ "$output" == *--pids-limit* ]]
   [[ "$output" == *--tg-token* ]]
   [[ "$output" == *--tg-lang* ]]
+  [[ "$output" == *--tg-alerts* ]]
+  [[ "$output" == *--min-throughput* ]]
   [[ "$output" == *--probe-urls* ]]
   [[ "$output" == *--metrics-dir* ]]
   [[ "$output" == *--bind-loopback* ]]
@@ -46,6 +48,18 @@ load helpers
   run bash "$INSTALLER" --tg-lang de
   [ "$status" -ne 0 ]
   [[ "$output" == *"--tg-lang"* ]]
+}
+
+@test "--tg-alerts takes all or failures" {
+  run bash "$INSTALLER" --tg-alerts quiet
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--tg-alerts"* ]]
+}
+
+@test "--min-throughput takes a non-negative integer" {
+  run bash "$INSTALLER" --min-throughput fast
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"--min-throughput"* ]]
 }
 
 @test "a token without a chat is refused, and the other way round" {

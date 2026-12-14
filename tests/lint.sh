@@ -7,5 +7,5 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 for t in RUN ADV GEM YTC WD CLI; do
   bash tests/render.sh "$t" > "$tmp/$t.sh"
 done
-shellcheck -S warning -s bash psiphon_install.sh tests/lint.sh tests/render.sh "$tmp"/*.sh
+shellcheck -S warning -s bash psiphon_install.sh country_exit.sh tests/lint.sh tests/render.sh "$tmp"/*.sh
 echo "shellcheck: clean"
