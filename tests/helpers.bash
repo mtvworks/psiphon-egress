@@ -18,7 +18,7 @@ heredoc_fn() { heredoc "$1" | sed -n "/^$2() {/,/^}/p"; }
 image_helpers() { sed -n '/^# Image references are kept/,/^}/p' "$INSTALLER"; }
 
 # The env file the installer writes, as text: what a reinstall and the watchdog read.
-env_block() { sed -n '/^cat > "$ENVF" <<EOF$/,/^EOF$/p' "$INSTALLER"; }
+env_block() { sed -n '/^cat > "\$env_tmp" <<EOF$/,/^EOF$/p' "$INSTALLER"; }
 
 # ---------------------------------------------------------------- scratch root --
 # The generated scripts talk to absolute paths and to docker, systemctl and curl. Under
