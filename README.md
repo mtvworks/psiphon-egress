@@ -1,18 +1,70 @@
+[РУССКОЕ ЧИТАЙМЕНЯ](README-RU.md)
+
 # psiphon-egress
 
-Psiphon as a second exit for an xray / Remnawave node — for destinations that
-refuse datacenter addresses.
+Psiphon as an egress point for an xray/remnawave node.
 
-The tunnel runs as a container, its SOCKS5 is published on a host-private
-address, and xray reaches it through a four-line outbound. systemd owns the
-lifecycle. A watchdog rotates the exit when it stops being *usable* — which is
-not the same question as whether it is still *up*.
+This is a copy of [Chara-Freedom/vps-psiphon](https://github.com/Chara-Freedom/vps-psiphon)
+(MIT) taken at **v1.5**, with our additions on top: the image is pinned by digest and
+carried forward by `update-image`, the container runs under memory, process and log
+ceilings, the watchdog alerts through Telegram (English or Russian) and checks the
+services the exit is actually for, and `routing`, `verify` and metrics answer the
+questions the outbound alone cannot. [CREDITS.md](CREDITS.md) says what came from where
+and what we changed — the base is theirs, the additions are ours.
 
-> Русская версия: [README.ru.md](README.ru.md)
+The script runs the Psiphon client in a container on the host's network, under systemd
+supervision, and gives xray two ways into one tunnel: a SOCKS5 on a host-private address,
+and a packet path — a tun device xray sends into by binding a connection to the device's
+address. Both leave from the same exit. They differ in what survives silence, in speed and
+in what they need: see [SOCKS and the packet path](#socks-and-the-packet-path). A separate
+watchdog tracks not just whether the tunnel is alive, but whether the exit address is
+still usable — and reconnects to a different one when it stops being usable.
 
-> Derived from [Chara-Freedom/vps-psiphon](https://github.com/Chara-Freedom/vps-psiphon)
-> (MIT). Almost all the code is theirs — see [CREDITS.md](CREDITS.md) for what
-> came from where and what we changed.
+The xray outbounds are a few lines each. The node does everything else.
+
+Companion project: **[vps-warp](https://github.com/Chara-Freedom/vps-warp)** — the
+same idea over Cloudflare WARP. The two coexist without conflict: WARP works at
+kernel level through `fwmark`, vps-psiphon through a local SOCKS and the address of its
+own tun device, so xray can hold all their outbounds at once and split traffic by rules.
+
+> ⚠️ **Do not install this on a server inside the country you are circumventing.**
+> The Psiphon client generates recognisable outbound circumvention traffic: under
+> DPI it is both blockable itself and a fingerprint that exposes the server. This
+> belongs on a foreign node you already reach through your own transport.
+
+> ⚠️ **If you run the image by hand, publish its ports with an address.** Psiphon
+> listens on `0.0.0.0` inside the container, so a `docker run -p 1080:1080` with no
+> address in front publishes SOCKS5, and the HTTP proxy with it, on *every* address
+> the host has, with no authentication. Port 1080 is scanned continuously; an exposed
+> one is found within hours and lands on public open-proxy lists, from where
+> reputation blocklists pick it up — being an open proxy is a listable condition on
+> its own, independent of anything you send. After that, strangers' traffic leaves
+> through your tunnel, on your bandwidth, and any egress filtering you run by port
+> number does not see it: whatever they do is encapsulated inside the tunnel's own
+> connection. The image's own instructions no longer do this: since
+> [psiphon-docker#8](https://github.com/swarupsengupta2007/psiphon-docker/pull/8)
+> (2026-10-31) both its compose snippet and its `docker run` line publish on
+> `127.0.0.1`. The danger is a port line without that prefix — typed from memory or
+> copied from an older guide. This script never listens on a wildcard of its own
+> accord: the client runs on the host's network and listens on the docker0 gateway (the
+> default) or on `127.0.0.1` — both host-private, and neither routable from outside.
+> Which of the two, and why it matters, is under
+> [Where the proxies listen](#where-the-proxies-listen).
+> `--bind` takes any other address you hand it, a public one included — that is your
+> call to make, and the access control such an address then needs is yours to add.
+>
+> The address prefix is the entire protection: `SOCKS_PORT` and `HTTP_PORT` decide
+> where psiphon listens inside the container, not who may reach it from outside.
+> Leave the 8080 line out if you have no use for the HTTP proxy — an unpublished
+> port cannot be exposed by mistake. Then verify rather than assume: `ss -tlnp |
+> grep -E '1080|8080'` must show `127.0.0.1` (or the address you chose), never
+> `0.0.0.0` or `[::]`.
+
+## Links
+
+- [Psiphon-Labs/psiphon-tunnel-core](https://github.com/Psiphon-Labs/psiphon-tunnel-core) — the client itself
+- [swarupsengupta2007/psiphon-docker](https://github.com/swarupsengupta2007/psiphon-docker) — the image, built from source in CI
+- [vps-warp](https://github.com/Chara-Freedom/vps-warp) — the same thing for Cloudflare WARP
 
 ## Install
 
@@ -21,366 +73,1279 @@ bash <(curl -fsSL https://raw.githubusercontent.com/mtvworks/psiphon-egress/main
   --no-http --bind-loopback --region 'DE,NL,FR,AT,CH,SE'
 ```
 
-Requirements: root, docker, curl, `ss` (iproute2), `flock` (util-linux).
-
-Every value is checked before anything is written: country codes (any case,
-comma- or space-separated), ports, an IPv4 `--bind`, memory and pid limits.
-Bad input stops the run instead of landing in a file that root sources.
-
-Those flags are not decoration:
-
-- `--bind-loopback` publishes SOCKS on `127.0.0.1`. Correct when xray runs in the
-  **host** network namespace (`docker inspect --format '{{.HostConfig.NetworkMode}}' remnanode`
-  says `host`). If it does not, drop the flag and the installer binds the docker0
-  gateway instead, which bridged containers can reach.
-- `--no-http` skips the HTTP proxy entirely. Nothing in this setup consumes it,
-  and on a Remnawave node port 8080 is frequently already taken — CrowdSec's
-  local API sits there by default.
-- `--region 'DE,NL,…'` makes a rotation pool. Without it the installer picks the
-  fastest exit anywhere on earth, which for a European node has meant Singapore.
-
-### Reinstalling
-
-Re-running the installer keeps what the last run settled on: ports and the
-address they are published on, the region and pool (including where rotations
-have moved it), deny/accept lists, watchdog tuning and its targets, the container
-ceilings, the image, alerts and metrics, and the Gemini, `--impersonate` and
-in-proxy switches. An explicit flag always wins; `--region ''` goes back to auto.
-
-The address matters most: xray's outbound in the panel dials it, so a bare re-run
-of a node installed with `--bind-loopback` must not move it to the gateway
-default. Older versions did, and the tunnel then read healthy while carrying
-nothing until the outbound was edited by hand.
-
-## After installing, do the routing
-
-The installer prints the outbound. **The outbound alone carries nothing** — the
-panel owns the node's xray config, so the rules go in the panel, not on the node:
+With an explicit exit country only:
 
 ```bash
-vps-psiphon routing
+bash <(curl -fsSL https://raw.githubusercontent.com/mtvworks/psiphon-egress/main/psiphon_install.sh) --region DE
 ```
 
-The two UDP rules it prints are not optional. This SOCKS is TCP-only: psiphon
-answers UDP ASSOCIATE with `REP=7 COMMAND NOT SUPPORTED`. Point UDP at it and DNS
-dies along with everything else; leave UDP direct and QUIC/HTTP3 keeps succeeding
-*outside* the tunnel, so a large share of traffic quietly ignores it. Blocking
-UDP — with DNS as the single exception — pushes clients onto TCP, which is the
-path that works.
+A node we actually run it on takes `--no-http` because on a Remnawave node port 8080 is
+frequently already taken by CrowdSec's local API, and `--bind-loopback` because the
+node's xray runs in the host's network namespace. Drop that flag if yours does not: the
+installer then binds the docker0 gateway, which bridged containers can reach.
 
-To tunnel one service rather than everything, scope **both** the UDP block and the
-TCP rule to the same list, and prefer the geosite category to hand-written names —
-`geosite:google-gemini` rather than `gemini.google.com`. A service is more hosts
-than its front page: Gemini's chat goes to `geminiweb-pa.clients6.google.com`, the
-Android app to `robinfrontend-pa` / `proactivebackend-pa` / `geller-pa.googleapis.com`.
-A list naming the page alone tunnels the page while the conversation leaves
-directly from the node, two addresses for one session. `routing` prints the
-scoped pair.
+Requires root, docker, curl, iproute2 (`ip`), a tun device (`/dev/net/tun`) and Linux
+5.7 or newer: the client runs unprivileged and binds its own dials to the public
+interface.
 
-## Checking the services the exit is for
+### Flags
 
-A tunnel can be alive, fast and in an accepted country and still be useless:
-Google refuses single Psiphon exits per service. On 2026-10-19
-`gemini.google.com` answered **403** through an AT exit for hours while every
-check here read green, until a rotation was made by hand.
+| Flag | Default | Purpose |
+|---|---|---|
+| `--region CC[,CC…]` | auto | exit country, ISO 3166-1 alpha-2. Several form a rotation pool |
+| `--device-region CC` | autodetected | region the client reports (cosmetic — the server decides by GeoIP) |
+| `--instance N` | 1 | which tunnel on this host, 1-99; N > 1 adds `-N` to every name — see Several tunnels on one host |
+| `--socks-port N` | 1080+N-1 | SOCKS5 port for xray |
+| `--http-port N` | 8080+N-1 | HTTP proxy port |
+| `--no-http` | — | do not run the HTTP proxy at all; remembered across reinstalls |
+| `--http` | — | run it after all — undoes a stored `--no-http` |
+| `--deny-regions 'CC…'` | `RU BY IR SY CU KP CN VE` | countries the exit must never be in; checked first, in every mode. Empty disables it |
+| `--bulk-test-mb N` | 4 | size of the watchdog's throughput download, MB — about 35 GB a month at 4. `0` judges the YouTube page instead, at no extra traffic, for a host whose traffic is metered or scarce. Remembered across reinstalls |
+| `--tunnel-pool N` | 1 | legacy: tunnels this instance keeps at once, 1-32 (Psiphon's `TunnelPoolSize`) — see A pool of tunnels in one instance. Remembered across reinstalls |
+| `--impersonate-youtube` | off | install curl-impersonate and let the watchdog open the page of a current YouTube video with a browser's TLS handshake, so that Google's captcha on YouTube is seen and rotates at once; see The captcha on YouTube. Remembered across reinstalls |
+| `--no-impersonate-youtube` | — | turn it off again |
+| `--impersonate-gemini` | off | install curl-impersonate and send the Gemini check's page request and message with a browser's TLS handshake, so that a captcha Google shows browsers opening Gemini's page on the exit is seen and rotates at once — for a node whose Gemini leaves through the tunnel while `www.google.com` does not; see A captcha that cannot be solved. Until 1.5 this was `--impersonate`, and a reinstall keeps a stored one as this. Remembered across reinstalls |
+| `--no-impersonate-gemini` | — | turn it off again; curl-impersonate is removed once neither is on |
+| `--bind ADDR` | docker0 gateway | host address the proxies listen on; the first IPv4 address of its interface |
+| `--bind-loopback` | — | listen on `127.0.0.1` instead of the gateway |
+| `--image REF` | `swarupsengupta2007/psiphon:latest`, pinned to a digest | container image. Upstream ships a moving `:latest`, which re-resolves on every pull — the code on the node could change with no local edit and no announcement. A ref with a moving tag is accepted, with a warning. A reinstall, and a later `update-image`, keep whatever this node settled on |
+| `--memory SIZE` | 512m | container memory ceiling. On a 1 GB node the OOM killer reaches for the largest process, and that is xray, not psiphon. Steady state measured across three nodes is 8-22 MiB |
+| `--pids-limit N` | 256 | process ceiling inside the container |
+| `--tg-token TOKEN` | — | Telegram bot token. The watchdog then alerts on every rotation with its reason, and when a rotation did not bring the tunnel back. Prefer `VPSPSI_TG_TOKEN` in the environment: a token on a command line is visible in `ps`. Kept in `/etc/default/vps-psiphon` at mode 0600 |
+| `--tg-chat ID` | — | chat id or `@channel` the alerts go to |
+| `--tg-thread ID` | — | forum topic inside that chat (`message_thread_id`) |
+| `--tg-lang en\|ru` | en | language of the alert texts. The watchdog log and the metrics stay in English, so the journal stays greppable either way |
+| `--tg-alerts all\|failures` | all | `all` sends an alert on every rotation; `failures` suppresses routine recovered rotations and alerts only when the new tunnel fails to answer or the Gemini check goes stale |
+| `--min-throughput N` | 800 | minimum throughput floor in KB/s (`0` disables) |
+| `--probe-urls 'URL…'` | `https://gemini.google.com/app` | services the exit is for, fetched through the tunnel on every check; a 403 or 451 from any of them rotates at once. `''` turns it off — see The services the exit is for |
+| `--metrics-dir DIR` | the collector's directory, if it exists | write Prometheus metrics for node_exporter's textfile collector after every check. `''` turns it off |
+| `--no-watchdog` | — | skip the watchdog |
 
-So the watchdog also fetches the services the exit is for, listed in
-`PROBE_URLS` (`--probe-urls 'https://… https://…'`, default
-`https://gemini.google.com/app`, `''` turns it off, kept across reinstalls):
+An empty region means auto — the fastest server in any country.
 
-- through the tunnel, on every check, as a GET cut off at 64 KB — a check costs
-  the head of a page, not the page;
-- a **403 or 451** from any of them is a failure like a wrong country: it counts
-  towards the same window, alerts once, and rotates;
-- nothing else is judged — not a timeout, a 5xx or a redirect. The target can be
-  down for reasons of its own, and a dead tunnel is caught by the other checks.
-
-`vps-psiphon status` fetches the same URLs and prints a `target` line for each.
-
-## Asking Gemini itself
-
-A status code cannot see Gemini's own geo-check: where Gemini declines an
-address, its page still answers **200**, and the refusal — error **1060**,
-"Gemini isn't available in your region yet" — only arrives in the answer to a
-message. So at every check the watchdog runs `vps-psiphon-gemini-check`, ported
-from [vps-psiphon](https://github.com/Chara-Freedom/vps-psiphon) 1.2–1.3:
-
-1. fetch `gemini.google.com/app` through the tunnel for its session fields;
-2. send one logged-out message and hold the answer open — Gemini can take a
-   minute or more, and Psiphon's servers cut a connection on which no byte has
-   moved for 30 s, so a second request on the same HTTP/2 connection trickles one
-   byte every 2 s until the answer is in (two minutes at most);
-3. **1060 → rotate at once**, without waiting for the failure window (the
-   cooldown still applies). A reply → ok. Anything else is *inconclusive* and
-   never rotates.
-
-About 1 MB per check. `--no-gemini-check` turns it off; `vps-psiphon gemini`
-runs it by hand, `vps-psiphon gemini --direct` from the host's own address — to
-tell a burned exit from a refusal that follows the whole host.
-
-Where this copy differs from upstream, and why:
-
-- **A reply without a place is ok.** Upstream calls a reply ok only when Gemini
-  names the place it puts the exit in. Measured from a US datacenter on
-  2026-11-05, Gemini answered "Hello! How can I help you today?" run after run
-  and never named one — under upstream's rule a served exit stays inconclusive
-  forever. Here a response candidate with text is enough, and its first words go
-  into the log, so an answer that is itself an error reads as one.
-- **An older curl costs precision, not the check.** Holding the answer open
-  needs curl with `--parallel` (7.66) and HTTP/2. Without them the message goes
-  alone: a refusal that arrives within 30 s is still read, and the log line says
-  that slower answers are lost.
-- **A stale check alerts.** Upstream's check once stopped working for days when
-  Gemini changed the frame of its refusal: every refusal read as
-  "inconclusive", and nothing rotated. A check that settles nothing for 18
-  checks in a row (3 hours) now raises one alert (`GEMINI_STALE_CHECKS`).
-
-### Browser captcha: `--impersonate`
-
-Where Gemini leaves through the tunnel while `www.google.com` leaves from
-another address, Google can flag the exit **for browsers only**: Gemini sends a
-browser to `www.google.com/sorry`, the captcha is bound to the tunnel's address,
-and opened from the other one it offers nothing to solve. Plain curl gets the
-page through the same exit, so no check sees it.
-
-`--impersonate` installs [curl-impersonate](https://github.com/lexiforest/curl-impersonate)
-under `/opt/vps-psiphon/curl-impersonate`, and the Gemini check fetches its page
-as the newest Chrome the build knows; a redirect to `/sorry` rotates at once.
-The message itself still goes by plain curl, so a message Google sends to
-`/sorry` is logged as `inconclusive (the message was sent to /sorry)` and never
-rotates: a captcha for curl's handshake says nothing about what a browser gets.
-The latest release is checked against the sha256 GitHub publishes for it; if
-that cannot be read or fails, a pinned release (v2.3.2, digests in the
-installer) is taken. A first install with `--impersonate` stops before changing
-anything if neither works; a reinstall keeps the build it has, and one that was
-not asked for again on this run is never blocked by the download. Off by
-default: where all of Google goes through the tunnel the captcha can be solved,
-and rotating would lose a usable exit. `--no-impersonate` removes the build.
-
-## In-proxy and Psiphon's tactics
-
-Psiphon's servers send every client *tactics* — settings applied on top of its
-config — and they put **in-proxy** first: the first dials of each tunnel go
-through a volunteer's device over WebRTC. That is built for users whose networks
-block Psiphon; an exit carries a whole host's traffic, and upstream measured such
-tunnels dying within minutes or crawling at a few hundred KB/s, while direct ones
-carried megabytes a second for hours.
-
-So the launcher writes `"DisableTactics": true` into `psiphon.config` at every
-start, seeding the file from the image first so that even the first tunnel after
-an install gets it. That alone keeps in-proxy out: tunnel-core disables every
-`INPROXY-WEBRTC` protocol by default, never picks a default-disabled one without
-a protocol limit, and only tactics can enable them — with tactics off it applies
-none, not even stored ones.
-
-Upstream also writes a `LimitTunnelProtocols` list. It names exactly the
-default-enabled protocols, so it adds nothing, and it is the one setting that
-can stop the client from starting: tunnel-core refuses a protocol name its build
-does not know, and an image newer or older than the list would loop on a dead
-tunnel. It is not written here (a list in the one-line form upstream writes is
-removed). The watchdog logs every tunnel the client brings up with its
-protocol — `tunnel up: QUIC-OSSH (dialled at …)` — which is where the exclusion
-shows. `--inproxy` lets Psiphon choose again.
-
-The launcher also raises Psiphon's window per connection from 128 KB to 1 MB
-(`"SSHChannelWindowSize": 32`): the default caps one connection at about
-20 Mbit/s over a 30 ms tunnel, however idle it is, and 1 MB measured 5–14×
-faster per connection in vps-psiphon's tests with no added wait for a small
-request behind eight downloads.
-
-Nothing the launcher edits can keep the tunnel from starting: every step is
-checked, and a config it cannot read in the shape it knows is left as the image
-wrote it — `status` then says in-proxy is not excluded, and one alert goes out.
-A config that is not JSON at all (Psiphon would stop on it at every start) is
-moved to `psiphon.config.broken` and seeded afresh. The one thing the launcher
-refuses is an address or port the installer would not write: an empty `BIND`
-in a hand-edited env file would publish the SOCKS on every interface — an open
-proxy — so it does not start at all.
-The regions are written from the env file at every start, auto as
-`"EgressRegion": ""`: the image's template says `SG` and replaces it only when a
-region is set, so auto used to mean Singapore — and a config written before
-kept saying so. A value in the env file that is not a two-letter code is not
-written; the launcher says so and starts anyway.
-
-## Every rotation is a fresh draw
-
-The client keeps the servers it knows in its config directory, and a plain
-restart kept bringing it back to the same server in the country: in
-vps-psiphon's journal, 13 rotations into one country over two days all came
-back to one server, and a pool of four countries kept landing on the same four
-exits. So every rotation — the watchdog's and `vps-psiphon rotate` — and
-`region` stop the client, empty `/opt/vps-psiphon/config` and start it again;
-the launcher seeds `psiphon.config` from the image's template and the env file.
-`advance-region` only edits the env file. (Ported from vps-psiphon 1.3.)
-
-## When rotations do not help
-
-A rotation drops every live connection. When the fault follows the host rather
-than the exit — Google refusing the node's whole pool, an upstream outage, a
-check gone stale — rotating every cooldown changes nothing but that. After
-**three rotations in a row with no passing check between them**, the cooldown
-doubles with each further one up to `ROTATE_COOLDOWN_MAX` (default 7200 s), and
-one alert says so; the first passing check ends it. Set `ROTATE_COOLDOWN_MAX`
-equal to `ROTATE_COOLDOWN` to turn it off.
-
-Failures also belong to the tunnel they were counted on: a tunnel started by
-anything — the watchdog, `rotate`, `region`, the installer, a crash — begins
-with an empty failure window (upstream's fix, ported), and a check during which
-the tunnel restarted is not judged at all.
-
-## Verifying it is not an open proxy
+Psiphon's own list of egress regions, the one built into its
+[Android](https://github.com/Psiphon-Inc/psiphon-android/blob/master/app/src/main/java/com/psiphon3/psiphonlibrary/RegionListPreference.java)
+and [Windows](https://github.com/Psiphon-Inc/psiphon-windows/blob/master/src/webui/main.html)
+apps, has 49 codes: `AE AR AT AU BE BG BR CA CH CL CO CZ DE DK EE ES FI FR GB GR HK
+HR HU ID IE IN IS IT JP KE KR LT LV MX MY NL NO NZ PL PT RO RS SE SG SK TW UA US ZA`.
+A client can exit only in a region it holds servers for, and it holds only part of
+the network, so the set that works is smaller and drifts over time. In November 2026,
+clients on several hosts saw 28 between them: `AT AU BE BR CA CH CZ DE DK ES FI FR GB
+ID IE IN IT JP KR LT NL NO PL RO RS SE SG US`. Your client's own list (instance N:
+container `vps-psiphon-N`):
 
 ```bash
-vps-psiphon verify
+docker logs vps-psiphon 2>&1 | grep AvailableEgressRegions | tail -1
 ```
 
-Checks every listener on the SOCKS port — and on the HTTP proxy port, which is
-just as open — flags wildcard *and* public addresses, checks that SOCKS actually
-works, and prints the one external test that means anything.
+A region outside that list brings no tunnel up: Psiphon keeps waiting and fetching
+server lists, and connects only once a fetch brings in a server there.
 
-**Do not use `nc -z`, or any TCP-connect probe, to decide whether the port is
-exposed.** Some providers tarpit every port and complete the TCP handshake for
-ports nothing listens on. On such a host `nc -z` reports "open" for a port that
-is firmly closed — and reports exactly the same for one that is genuinely
-exposed, so it cannot distinguish the safe case from the dangerous one. Only a
-real SOCKS handshake can:
+### Ports already in use
+
+The client binds its ports when the container starts, which is after the
+installer has written its files and enabled its units. An unchecked collision
+therefore does not fail the install. What it used to give you, in order: a service
+looping on a bind error, then about two minutes of complete silence while the
+installer waited for a tunnel — the container runs with `--rm`, so each crash
+deleted it and there was no log left to report — and then a closing "here is your
+outbound" and exit 0, over a service that had never once run. Both ports
+are checked up front instead, and the two are not treated alike:
+
+- **SOCKS** is refused, never moved. This port is the one xray's outbound dials,
+  so relocating it would leave a healthy-looking tunnel that carries no traffic.
+  The error names the process or container holding the port and suggests a free
+  one for `--socks-port`.
+- **HTTP** is moved to the next free port, because nothing in this setup consumes
+  it. A port you name explicitly with `--http-port` is refused rather than
+  reinterpreted; `--no-http` turns the proxy off entirely. That last one is
+  stored, so a reinstall keeps the proxy off until `--http` asks for it
+  back — a decision to remove a port should not be undone by re-running the
+  installer.
+
+A collision is judged the way the kernel judges it, not by comparing strings: a
+listener on `0.0.0.0` blocks every bind of that port, so a neighbouring container
+published on `0.0.0.0:8080` does collide with our `127.0.0.1:8080`.
+
+Should the container fail to start anyway, the installer reports the actual docker
+error, stops the unit so it is not looping while you read it, and exits non-zero —
+about three seconds from launch, rather than two minutes of nothing.
+
+## Outbound
+
+```json
+{
+  "tag": "psiphon-out",
+  "protocol": "socks",
+  "settings": {
+    "address": "172.17.0.1",
+    "port": 1080
+  }
+}
+```
+
+```json
+{
+  "tag": "psiphon-tun",
+  "protocol": "freedom",
+  "sendThrough": "10.9.1.2",
+  "streamSettings": {
+    "sockopt": { "domainStrategy": "ForceIPv4" }
+  }
+}
+```
+
+The first is the SOCKS5, the second the packet path: xray binds the connection to the tun
+device's address, and a routing rule on the host sends whatever leaves from that address
+into the tunnel. `ForceIPv4`, because the packet path carries IPv4 only. The installer
+prints both with the addresses it actually set — copy those, not the sample: the SOCKS
+address is read from the host, and the tun address follows the instance number.
+
+The packet path needs xray on the host's network, since the tun address exists only there.
+A remnawave node runs that way; the installer warns if the xray container does not.
+
+Routing rules are yours to decide. Through the SOCKS5 **do not send UDP** — the Psiphon
+local proxy does not support it (see Measurements).
+
+### SOCKS and the packet path
+
+Both go through the same tunnel and leave from the same exit address: measured, YouTube
+reported the same `GL` and the same `remoteHost` through either. What differs is who holds
+the connection to the destination.
+
+- **SOCKS5.** Psiphon's server opens the connection to the destination itself, one per
+  request, and carries each over the tunnel in an SSH channel of its own (port
+  forwarding).
+- **Packet path.** The client relays IP packets between the tun device and the server over
+  one SSH channel, and the server passes them on to the internet. The TCP connection runs
+  from the host to the destination.
+
+Measured on 2026-12-01, both paths through the same tunnels:
+
+| | SOCKS5 | Packet path |
+|---|---|---|
+| Idle connection | closed by Psiphon's server 30 s after its last byte | not closed: alive at the end of every test, 120–200 s |
+| One connection, fast server | 64–69 MB/s | 30–31 MB/s |
+| Eight connections at once | 66–80 MB/s in total | 26–34 MB/s in total |
+| One connection, slow server | 1.0–1.1 MB/s | 0.4–0.5 MB/s |
+| Request latency (`generate_204`) | 64–76 ms | 80–94 ms |
+| UDP | not supported | carried: DNS sent straight to `8.8.8.8` answered |
+| Name resolution | by Psiphon's server (`socks5-hostname`) | by xray on the host |
+| Needs | docker | also a tun device, xray on the host's network, Linux 5.7+ |
+
+**The idle cut.** Psiphon's servers close a port-forwarded connection on which no byte has
+moved in either direction for 30 seconds — `IdleTCPPortForwardTimeoutMilliseconds`, 30000 by
+default in Psiphon's server code and set on their side; no client setting reaches it. A TLS
+connection to `daily-cloudcode-pa.googleapis.com` left idle ended 28.4–30.1 s after its last
+byte through each of seven tunnels, and stayed open 150 s from the host's own address. TCP
+keepalive does not hold it: a keepalive carries no payload, and the server counts payload.
+A client that sends nothing while it waits for a slow answer loses the connection after
+30 s. On the packet path the server keeps no such timer — a flow idle for 60 s is only
+dropped from its tracking and taken up again by the next packet — and the same idle
+connection was alive at the end of every test.
+
+**The speed.** On the packet path one tunnel carried about 30 MB/s whatever the number of
+connections, against 66–80 MB/s through the SOCKS5 of the same tunnel. The packet channel's
+window (`SSHPacketTunnelChannelWindowSize`, 16 × 32 KB by default) is not what caps it:
+raised to its maximum, 128, the packet path carried 30–34 MB/s.
+
+**The first packet.** The server takes the client's address from the first packet of a
+session and sends every reply there. So nothing but traffic from the tun address is routed
+into the device — never a default route. In a test where a default route pointed into the
+device from the start, the client's own dials to other Psiphon servers leaked into it with
+another source address, and 7 of 8 new tunnels carried nothing back; with only traffic from
+the tun address routed in, 8 of 8 worked.
+
+**Sharing the tunnel.** All SSH channels of a tunnel write to its one connection under a
+single lock, packet by packet, with no queue and no fairness between them
+(`handshakeTransport.writePacket` in Psiphon's SSH fork). Every SOCKS5 connection is a
+channel of its own; the packet path is one channel for everything sent into the tun device.
+So while many SOCKS5 connections are busy in the same tunnel, the whole packet path gets
+about the share of one of them. Measured on 2026-12-01 on one tunnel, 40 s per step:
+parallel downloads through its SOCKS5, `generate_204` through the packet path every second,
+and 4 MB through the packet path once a step.
+
+| Through the SOCKS5 | Tunnel in total | Packet path, 4 MB | Packet path, `generate_204` |
+|---|---|---|---|
+| nothing | — | 21.5 MB/s | 0.04 s |
+| 4 downloads | 10.5 MB/s | 25.6 MB/s | 0.04 s, at most 0.13 s |
+| 300 downloads | 22.4 MB/s | 158 KB/s | 0.59 s, at most 1.11 s |
+| 300 downloads, each read at 20 KB/s | 2.3 MB/s | failed | no answer within 5 s, every probe; the SOCKS5 likewise — cause not established |
+
+Under real traffic it went further. On tunnels carrying 150–370 SOCKS5 connections, mostly
+video, the packet path of the same tunnel moved 16–21 KB/s while the tunnel moved
+5.6–6.4 MB/s, and new connections through it stopped completing. The server holds packets
+for the packet path in a 512 KB queue and drops what does not fit, without a counter; at
+that rate a packet waits about 30 s, so replies to new connections (SYN-ACKs) arrived more
+than 30 s late, after the host had given up on them, and the repeated attempts kept the
+queue full. On one tunnel this set in within 8 minutes of normal work, with no change of
+server. With 0–72 SOCKS5 connections in the tunnel the packet path worked in every probe;
+with 145–373 it failed on some tunnels and not on others. In an instance whose SOCKS5
+carries only the watchdog's probes, the packet path has the tunnel to itself.
+
+### Where the proxies listen
+
+The container runs on the host's network, so the client listens on the host itself — on
+the interface Psiphon is given (`ListenInterface`), at its first IPv4 address. Two addresses
+are supported:
+
+| | reachable by |
+|---|---|
+| docker0 gateway — default, usually `172.17.0.1` | the host, and containers on the default bridge |
+| `127.0.0.1` — `--bind-loopback` | processes on the host only |
+
+Neither is reachable from the internet. What the gateway costs is that other containers on
+the default bridge reach the tunnel too, which is what `--bind-loopback` is for when that
+matters. `--bind ADDR` listens on any address you name instead — the first IPv4 address of
+its interface — and guarding one that is reachable from outside is then yours to do.
+
+Until 1.4 the ports were published through docker, and on loopback that cost a core:
+docker writes a DNAT rule for every published port, but a loopback destination needs
+`net.ipv4.conf.all.route_localnet`, which docker does not set, so `docker-proxy` copied
+every byte in userspace — 0.10 of a core sustained on a node carrying ~100 new connections
+per second, 0.27-0.36 at peak, against 0.00 on the gateway. With nothing published,
+neither address carries that cost now.
+
+Moving this on an existing install takes two edits and needs both: re-run the
+installer with the new setting, and change the address in the outbound. The
+installer cannot do the second — the outbound lives in your panel — so it warns
+loudly and reprints the outbound whenever the address moves.
+
+Older guides wrap this in a `"servers": [ … ]` array. Xray still parses that form —
+`infra/conf/socks.go` keeps both — but it is V2Ray legacy, no longer in the Xray
+documentation, and panels that validate against the current schema will flag it.
+
+### Expect to keep a second outbound
+
+Psiphon exits are shared circumvention infrastructure, which is exactly the category
+aggressive bot protection refuses. Measured: Reddit answers a Psiphon exit with
+"you've been blocked by network security" while serving the same client normally
+through a Cloudflare WARP exit.
+
+So route per domain rather than sending everything one way. In practice the two
+egresses fail on opposite sides — Google distrusts WARP ranges, Cloudflare-fronted
+sites distrust shared circumvention exits — which makes them complements rather than
+alternatives. That reasoning is inference; the Reddit and Google results behind it are
+measured.
+
+### Several tunnels on one host
+
+One instance is one Psiphon tunnel: every connection routed to it shares one server
+and one exit address. When a single tunnel is no longer enough — or a bad pick should
+not reach all of your traffic at once — `--instance N` installs another, fully
+separate one:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/main/psiphon_install.sh) --instance 2 --region NL
+```
+
+Every name gets `-2`: the CLI is `vps-psiphon-2`, the units `vps-psiphon-2.service`
+and `vps-psiphon-2-watchdog.timer`, the parameters `/etc/default/vps-psiphon-2`. Its
+ports default to `1080+N-1` and `8080+N-1` — 1081 and 8081 for the second — and a
+taken HTTP port moves as usual. Its packet path is its own as well: the device
+`vps-psiphon-2`, the address `10.9.2.2`, routing table 5102, outbound tag
+`psiphon-tun-2`. The first instance keeps its plain names, so an
+existing install is not touched. Two instances share nothing but the image: each has
+its own exit, pool, watchdog and journal, and `vps-psiphon-2 uninstall` removes only
+its own files. Numbers only, 1 to 99 — a word could collide with the first instance's
+own file names.
+
+Which traffic goes to which instance is your routing. Split it by where the traffic
+comes from, not per connection: then each user stays on one exit address, and each
+watchdog judges the only tunnel its traffic uses. A pool of tunnels inside one
+instance (`--tunnel-pool`, next section) splits per connection instead: one user leaves
+from several addresses at once, and the watchdog's probes see whichever tunnel takes
+them.
+
+For a node that receives traffic from other nodes, Xray's `vlessRoute` makes the split
+a config edit on each of them. VLESS lets a client set the 7th and 8th bytes of its
+UUID — the third group — to anything: the server still authenticates the same user and
+hands those two bytes to routing as a number. An upstream node whose outbound carries
+`…-0002-…` in that group lands on the second instance with:
+
+```json
+{
+  "vlessRoute": "2",
+  "domain": ["domain:google.com", "geosite:youtube"],
+  "outboundTag": "psiphon-out-2"
+}
+```
+
+Put such rules before the general one: the first match wins. An ordinary UUID has
+`4xxx` in that group — `vlessRoute` 16384-20479 — so it matches no small number and
+falls through to the general rule.
+
+### A pool of tunnels in one instance
+
+**Legacy.** The pool was built against bad tunnels, and the bad tunnels turned out to be
+Psiphon's in-proxy ones, which a pool does not avoid — see
+[Bad tunnels: what they turned out to be](#bad-tunnels-what-they-turned-out-to-be). To
+split a heavy load, separate instances (previous section) are the better tool and the
+one this project runs on its own exits: each user keeps one exit address, and each
+watchdog judges the one tunnel its traffic uses. The pool stays because it is an option
+of Psiphon's own core, and a single instance under a very large load is a case it may
+still serve.
+
+`--tunnel-pool N` (1-32, default 1) sets Psiphon's own `TunnelPoolSize`: the instance
+keeps up to N tunnels open at once, each to a server of its own, and spreads new
+connections over them. A single connection is no faster — each one runs inside one
+tunnel — but a busy node gains twice:
+
+- the load no longer queues behind one server: on one busy node, eight parallel
+  downloads carried 167 Mbit/s over a pool of 4 (three tunnels up) against 92 over a
+  single tunnel;
+- a tunnel that dies takes only its share of the connections with it; the rest carry
+  on, and SOCKS reads dead only when every tunnel is.
+
+The price:
+
+- **One user leaves from several addresses at once.** Google judges a session by its
+  address, and a session whose requests arrive from different addresses can get a
+  captcha with no checkbox to pass. Separate instances, split by where the traffic
+  comes from (previous section), never do this; a pool always does.
+- **The watchdog sees one tunnel per check** — whichever takes the probe's connection.
+  A bad tunnel (a denied country, a mismatch) is caught when a probe lands on it, and a
+  rotation restarts the whole pool, good tunnels included.
+
+For Gemini alone a pool buys nothing: leave it at 1. Every tunnel is picked in the
+requested country, so the server's country stays one value for the whole pool. With a
+pool, the watchdog adds the count to each reading — `tunnels 3/4` — and `status` shows
+it. The setting is remembered across reinstalls and applies from the next restart;
+`--tunnel-pool 1` returns to one tunnel.
+
+## Managing it
+
+```
+vps-psiphon                 state: region, server's country, exit IP, Google's verdict, targets, Gemini's answer
+vps-psiphon verify          exposure + a real SOCKS handshake, and the state of the packet path
+vps-psiphon routing         the panel rules the outbound is useless without, with the reasoning
+vps-psiphon rotate          fresh tunnel → different exit IP
+vps-psiphon region JP       change exit country
+vps-psiphon pool 'DE NL FR' countries to rotate through ('' clears it)
+vps-psiphon update-image [--check] [REF]
+                            move the digest pin to the followed tag's build; --check only reports
+vps-psiphon gemini [--direct]
+                            ask Gemini now, through the tunnel or from the host's own address
+vps-psiphon notify-test     send a test Telegram alert
+vps-psiphon speed           50 MB single stream + 4 streams aggregate
+vps-psiphon logs [n]        Psiphon client log
+vps-psiphon watchdog [n]    watchdog journal
+vps-psiphon uninstall       remove everything, including this CLI
+```
+
+A second instance answers to `vps-psiphon-2`, with the same commands.
+
+## What gets installed
+
+| File | Role |
+|---|---|
+| `/etc/default/vps-psiphon` | parameters |
+| `/usr/local/sbin/vps-psiphon-run` | container launcher (`ExecStart`); at every start brings up the packet path and writes the ports, the listen interface, the window, the pool size, tactics off and the protocol list into Psiphon's config |
+| `/usr/local/sbin/vps-psiphon-watchdog` | liveness + unusable-exit detector |
+| `/usr/local/sbin/vps-psiphon-gemini-check` | asks Gemini itself whether it serves the exit |
+| `/usr/local/sbin/vps-psiphon-youtube-check` | asks YouTube whether a browser on the exit is sent to its captcha; the watchdog runs it with `--impersonate-youtube` only |
+| `/usr/local/sbin/vps-psiphon` | CLI |
+| `vps-psiphon.service` | container under systemd, `Restart=always` |
+| `vps-psiphon` device, `10.9.1.2/30` | the packet path: a tun device owned by the client's user, and a rule `from 10.9.1.2 lookup 5101` that routes into it |
+| `vps-psiphon-watchdog.timer` | check every 5 minutes |
+| `/opt/vps-psiphon/config` | Psiphon config (container volume) |
+| `/opt/vps-psiphon/curl-impersonate` | with `--impersonate-youtube` or `--impersonate-gemini` only: the latest curl-impersonate release, checked against its sha256 |
+| `/var/log/vps-psiphon-watchdog.log` | watchdog journal |
+| `/var/lib/vps-psiphon-watchdog.state` | watchdog counters |
+| `/var/lib/vps-psiphon-watchdog.seen` | the last tunnel the watchdog logged |
+| `/etc/logrotate.d/vps-psiphon` | weekly rotation of the watchdog log |
+| `<metrics-dir>/vps-psiphon.prom` | Prometheus metrics, with `--metrics-dir` or when a collector directory exists |
+
+For instance N > 1, every name above carries `-N`: `/etc/default/vps-psiphon-2`,
+`vps-psiphon-2.service`, `/opt/vps-psiphon-2/config` and so on.
+
+## What this copy adds
+
+Nothing here replaces a mechanism upstream has; each plugs a hole the mechanisms above
+leave open.
+
+### The image is pinned by digest, and `update-image` moves the pin
+
+`IMAGE` is stored as `repo:tag@sha256:…`: the digest is what runs, the tag is what
+updates follow. A pull can no longer change the code under you silently — which also
+means the node never picks up a fix on its own:
+
+- `vps-psiphon update-image --check` pulls the followed tag and shows whether the digest
+  moved; nothing changes, no restart.
+- `vps-psiphon update-image` switches to the new digest, restarts the tunnel (live
+  connections drop) and removes the old image.
+- `vps-psiphon update-image repo:v3` switches **and** makes `:v3` the followed tag from
+  then on. A bare digest pins that build and keeps the tag.
+
+The old image stays on disk until the new build has carried a request. If it has not,
+the pin goes back and the old build runs again: a broken release costs one restart, not
+a dead tunnel and a re-pull by digest. A reinstall keeps both the pin and the followed
+tag.
+
+### Ceilings on the container
+
+`--memory 512m`, `--pids-limit 256` and `--log-opt max-size=10m,max-file=3`. On a 1 GB
+node the OOM killer reaches for the largest process, and that is xray, not psiphon; the
+client's steady state measured across three nodes is 8-22 MiB. json-file logging is
+unbounded by default and psiphon is chatty on every dial. The watchdog log is rotated
+weekly through `/etc/logrotate.d/vps-psiphon`. Both ceilings are remembered across
+reinstalls, so a node sized down by hand stays that way.
+
+### Alerts through Telegram, in English or Russian
+
+`--tg-token` and `--tg-chat` (plus `--tg-thread` for a forum topic) turn on an alert on
+every rotation — with the reason, the old and new exit, and the region step — and one
+when a rotation did not bring the tunnel back. Alerts go directly, never through the
+tunnel: an alert about a dead tunnel must not depend on it. The token is written into
+`/etc/default/vps-psiphon` at mode 0600 and reaches curl through its config on stdin, so
+it is never in `ps`. `--tg-lang ru` sends the texts in Russian; `--tg-alerts failures` keeps only real failures (new tunnel unanswered or Gemini check stale) out of Telegram while keeping every rotation in the log; the journal and the
+metrics stay in English. `vps-psiphon notify-test` checks the setup.
+
+### Dedicated country exits and active-passive failover
+
+For nodes that expose separate egress countries in a subscription (with optional 1+1 active-passive failover via Xray `burstObservatory` and `leastLoad` balancer), use `country_exit.sh`:
+
+```bash
+bash country_exit.sh --region US --primary 2 --standby 6 --tg-alerts failures
+```
+
+Additional instances on the same host reuse `/opt/vps-psiphon*/curl-impersonate` via hardlinks (`cp -al`, zero extra disk space). You can also print the Xray routing JSON directly with `vps-psiphon-2 routing --country-exit --failover 6 --inbound VLESS-XHTTP-PS-US`.
+
+### The services the exit is for
+
+A tunnel can be alive, fast and in an accepted country and still be useless: on
+2026-10-19 `gemini.google.com` answered **403** through an AT exit for hours while every
+other check read green, until a rotation was made by hand. So the watchdog also fetches
+the services listed in `PROBE_URLS` (`--probe-urls`, default
+`https://gemini.google.com/app`), through the tunnel, on every check:
+
+- a GET cut off at 64 KB — a check costs the head of a page, not the page;
+- a **403 or 451** from any of them is a failure like a wrong country: it rotates at
+  once;
+- nothing else is judged — not a timeout, a 5xx or a redirect. The target can be down
+  for reasons of its own, and a dead tunnel is caught by the other checks.
+
+`vps-psiphon status` fetches the same URLs and prints a `target` line for each, with the
+same verdict the watchdog will reach.
+
+### Metrics
+
+If `/var/lib/node_exporter/textfile_collector` exists (or `--metrics-dir` points
+elsewhere), the watchdog writes `vps-psiphon.prom` there after every check:
+`vps_psiphon_up`, `vps_psiphon_check_ok`, `vps_psiphon_throughput_kbps`,
+`vps_psiphon_failures`, `vps_psiphon_target_refused`, `vps_psiphon_gemini_result`
+(0 ok, 1 refused, 2 inconclusive, 3 captcha, 4 denied), `vps_psiphon_country_info`
+labelled by country, and `vps_psiphon_last_check_timestamp_seconds`. Instance 2 writes
+`vps_psiphon_2_*` beside it. The file is written to a temporary name and renamed, so a
+scrape never reads half of one.
+
+### `routing` and `verify`
+
+`vps-psiphon routing` prints the panel rules both outbounds need — the packet path's
+`freedom` + `sendThrough` line included — and the scoped pair for tunnelling one service
+rather than everything. `vps-psiphon verify` judges every listener on the SOCKS and HTTP
+ports (a second one on a wildcard is exactly what it exists to catch), reports the state
+of the packet path, and prints the one external test that means anything.
+
+**Do not use `nc -z`, or any TCP-connect probe, to decide whether the port is exposed.**
+Some providers tarpit every port and complete the TCP handshake for ports nothing listens
+on. On such a host `nc -z` reports "open" for a port that is firmly closed — and reports
+exactly the same for one that is genuinely exposed, so it cannot distinguish the safe
+case from the dangerous one. Only a real SOCKS handshake can:
 
 ```bash
 # from another machine — it must FAIL
 curl --max-time 20 --socks5-hostname <host>:1080 https://api.ipify.org
 ```
 
-This matters because the failure mode is severe. Published on a wildcard address,
-this is an open SOCKS5 proxy: port 1080 is scanned continuously, open ones are
-found within hours, and they land in public proxy lists and from there in
-reputation blocklists — being an open proxy is grounds for listing on its own.
-After that, other people's traffic runs on your bandwidth, inside your tunnel,
-where egress port filtering cannot see it.
+## The watchdog
 
-## Managing it
+Rotation triggers. Each rotates at the first failure except a slow tunnel, which waits for
+a second failure in a row; the seventh applies only with `--impersonate-gemini`, the
+ninth only with `--impersonate-youtube`:
+
+1. **tunnel dead** — SOCKS does not answer.
+2. **denied country** — Google places the exit in a sanctioned or Google-blocked
+   region (`DENY_REGIONS`, default `RU BY IR SY CU KP CN VE`). Checked first, in
+   every mode.
+3. **country mismatch** — Google's verdict about the exit (`GL`) is not the country
+   Psiphon reports for the server it connected to. Google has reclassified that
+   address, and such exits break Google's AI services — see
+   [A mismatch, not a country](#a-mismatch-not-a-country). There is no list of
+   acceptable verdicts: the fault is the disagreement itself, and an exit where both
+   sides say the same country works, whichever country it is. If either side cannot
+   be read, nothing is judged.
+4. **stalled tunnel** — SOCKS answers the liveness probe, but no HTTP request through
+   the tunnel completes at all. Judged by the absence of a response rather than its
+   size, so Google's captcha — small, but a response — is never read as a stall.
+5. **slow tunnel** — the exit answers, from the right country, and carries almost
+   nothing. Psiphon picks its server once per tunnel, so a bad pick persists until
+   something forces a reconnect, and both checks above stay green the whole time.
+   The rate is measured on part of a large file from Google's own download host
+   (`BULK_TEST_MB`, 4 MB by default), counted from its first byte on; below
+   `MIN_THROUGHPUT_KBPS` counts as a failure. The first byte is left out on purpose. A
+   busy tunnel queues: a new request may wait seconds for its first byte while a
+   download that is already flowing still runs fast — a page loads a little late, a
+   video keeps its quality. The YouTube page, which the country check fetches anyway,
+   is smaller than one connection's window and arrives in a round trip or two, so its
+   rate is mostly that wait: it reads a queue as slowness. The page's rate and the
+   time `generate_204` took are still logged with every check, so a queue stays
+   visible; it is just not judged. If the download itself cannot be fetched, the page
+   is judged instead, so an outage on Google's side cannot rotate the tunnel forever.
+   4 MB is four windows of one connection: the download outlives several turns of its
+   window, so a round trip stretched by a queue caps it as it would cap a video, and
+   at the floor it still takes about five seconds. At 4 MB every five minutes it costs
+   about 35 GB a month; `--bulk-test-mb 0` returns to judging the page, at no extra
+   traffic. Every check logs its rate, which is what makes a gradual decline visible
+   at all. A check reads, in one line of the journal:
+
+   ```
+   throughput 1353 KB/s (country DE, server DE); download 8192 KB at 1353 KB/s after
+   the first byte (1.03s), page 270 KB/s; generate_204 in 1.2s
+   ```
+
+   (taken at 8 MB, the first default; the default is now 4)
+
+   The numbers are real — one tunnel, measured the way the watchdog measures now — and
+   they are why the page was replaced: the old test rotated this tunnel for a page at
+   353 and 514 KB/s, while a download through it ran at 1353 KB/s — about 11 Mbit/s,
+   enough for 1080p — behind a first byte that waited a second. The same evening
+   another tunnel was rotated for a page at 208 and 291 KB/s while downloads through
+   it read 3324 and 4045 KB/s and `generate_204` came back in 0.06–0.20 s. The
+   download does not excuse a genuinely starved tunnel: on another node the same
+   evening, three tunnels in a row gave a download 22–203 KB/s after its first byte,
+   and those are rotated under either test.
+
+   Two days on the download test bear this out. Over about 50 hours on 28–30
+   September, on four nodes — five tunnels, one node running two — 2713 checks logged
+   both readings. The page alone was slow 223 times, the download alone 7. After a
+   slow page alone, the next check of the same tunnel downloaded above the floor 205
+   times out of 221, while the page itself recovered only 147 times. Of the seven slow
+   downloads, three sat on the edge, at 593 to 721 KB/s, and passed the next check;
+   three fell on tunnels already on their way out, and the last on the final check in
+   the logs. Where both failed, 115 checks, the median first byte per node was 1.8 to 7
+   seconds: genuine stalls, which either test rotates.
+
+   What matters is which rule would end a tunnel, and when. Run over all 81 tunnels,
+   two failures in a row would have ended 17 on the same check under either test. The
+   page would have ended 7 more one to three checks sooner — tunnels that were dying
+   anyway, so there the download reacts up to fifteen minutes later. The page would have
+   ended another 7 from 36 minutes to 10.3 hours sooner, while the download in between
+   held medians of 2.6 to 7.7 MB/s, and 11 that the download never ended, 6 of them
+   with the download above the floor on both checks; one of those went on serving for
+   11.6 hours. The download ended one tunnel the page would have kept, and it was dying,
+   with a first byte of 7 to 10 seconds. It never ended a tunnel before the page did.
+
+   The slow pages came in two kinds. Most had a queue behind them: a median first byte
+   of 0.6–0.8 s and `generate_204` in about a second. Two thirds of the rest came from a
+   single tunnel on one node — 63 slow pages in 147 checks with a first byte in 0.16 s
+   and `generate_204` in 0.12 s, the page at about 900 KB/s against a download of
+   about 2000. There was no queue at all, and why the page was slow there is not known.
+   The next tunnel on that node, 26 hours long, had 6 in 294. On a fast, quiet tunnel
+   the page tops out near 2500 KB/s while the download reads 18 000: the page measures
+   the round trip, not the channel.
+
+   The floor is one number for every node, 800 KB/s. On the download it means that one
+   connection sustains about 6.4 Mbit/s — roughly what 1080p needs. It was first
+   fitted on the page: replaying three nodes' own logged history (~40 hours each,
+   medians 1765 / 1987 / 3079 KB/s) through the window rule, 800 caused no rotation on
+   any of them while 1000 cost the slowest two and 1200 five — and a real collapse is
+   caught on the second check either way. A healthy tunnel downloads in the thousands
+   of KB/s to the tens of thousands, so the floor sits no closer to health than it
+   did. What made the old default of 100 useless was its distance from reality: a
+   working tunnel reads in the thousands, so a fifteen-fold collapse passed for
+   health. A new tunnel is judged from its first check, about five minutes in; its
+   ramp takes a minute or two. An earlier version excused that reading; across four
+   nodes over five weeks, with checks then ten minutes apart, of 276 tunnels with a
+   slow first reading the excuse changed nothing for 28, spared 22 that went on to
+   serve, and kept 226 that were rotated anyway one check longer — ten minutes each,
+   45 hours in all.
+
+   Slow and dead tunnels that pile up in every country of the pool at once, one rotation
+   after another, came on these exits from Psiphon's in-proxy tunnels, which its
+   servers had started to put first; the launcher now turns that off — see
+   [Bad tunnels: what they turned out to be](#bad-tunnels-what-they-turned-out-to-be).
+6. **Gemini refuses** — asked directly, at every check, like everything above. Gemini
+   keeps a geo-check of its own that `GL` does not track, so an exit can pass
+   everything above and still be refused — see
+   [Gemini keeps its own geo-check](#gemini-keeps-its-own-geo-check). Its answer can
+   also change while a tunnel lasts: an exit it had served for ten hours was refused,
+   and an earlier version, which asked once per tunnel and then every two hours
+   (`GEMINI_CHECK_SEC`, dropped from the settings by a reinstall), would have kept it
+   up to two hours more. A refused exit stays refused. An answer that is neither a
+   reply nor a refusal is logged as inconclusive and never rotates.
+7. **Gemini captcha** — only with `--impersonate-gemini`. The page the Gemini check fetches
+   anyway goes with a browser's TLS handshake, and a redirect to
+   `www.google.com/sorry` rotates at once — see
+   [A captcha that cannot be solved](#a-captcha-that-cannot-be-solved). No request is
+   added.
+8. **denied behind the captcha** — when the check's message is sent to Google's captcha,
+   Gemini's own answer is out of sight; on some exits that is most checks. Then, and only
+   then, the check reads the country Google Search places the exit in, and a country in
+   `DENY_REGIONS` rotates at once — see
+   [The captcha on the anonymous message](#the-captcha-on-the-anonymous-message).
+9. **YouTube captcha** — only with `--impersonate-youtube`. The page of a current
+   YouTube video, opened with a browser's TLS handshake, is redirected to
+   `www.google.com/sorry`; it rotates at once — see
+   [The captcha on YouTube](#the-captcha-on-youtube). Asked before Gemini, so an exit
+   it rotates is not asked further.
+
+With `--impersonate-youtube` or `--impersonate-gemini` on, curl-impersonate must be in
+place. The installer never leaves it missing: it puts the build in before anything else
+and stops if it cannot. Should it go missing all the same, the watchdog does not work
+around it: it logs an `ERROR`, judges and rotates nothing, and its unit fails until the
+installer is run again; the checks, run by hand or by `status`, print `ERROR` and exit 5.
+
+Only a slow tunnel waits for a second failure in a row. Every other trigger is decisive:
+one failure rotates at once, because those do not pass by themselves. Across four
+nodes' logs — two since mid-August, two since early September — the check after a
+failure that did not rotate — ten minutes later, the interval then — found Google's
+verdict about the exit unchanged 173 times out of 173, and a dead or stalled tunnel
+still failing 98 times out of 113, carrying nothing in the meantime. A slow tunnel had
+recovered by then about half the time, 387 times out of 755, and that is what the
+second check is for.
+
+A check during which the tunnel restarted — the installer, `rotate` or `region` — is
+not judged: its readings belong to neither tunnel, and a decisive failure among them
+would rotate the fresh one for nothing. The journal says so and the counters stay as
+they were.
+
+Psiphon replaces a tunnel on its own when the connection to its server drops: within
+the same container and the same country, in about twenty seconds. That is why
+`recovered` can name a different exit with no rotation in between. It sees only a
+dropped connection, though — not a slow exit, a wrong country or a Gemini refusal —
+which is what the watchdog is for. A check that coincides with such a replacement
+reads the dying tunnel: its requests hang until Psiphon cuts them, the check ends that
+same second, usually as a slow reading with `gemini: inconclusive (no reply)`, and
+that failure is counted against the next tunnel. On one node it did not happen once in
+48 hours; on a bad evening it happened twice across four nodes, and neither time was a
+serving tunnel rotated, so it is left as it is.
+
+Every tunnel that comes up is logged with its protocol — after a rotation, after such a
+replacement inside the container, after any restart:
 
 ```
-vps-psiphon status                  exit IP, country, captcha, throughput, targets
-vps-psiphon verify                  exposure + functional check
-vps-psiphon routing                 panel rules, with the reasoning
-vps-psiphon rotate                  new tunnel, new exit, advances the pool
-vps-psiphon region DE               pin one country
-vps-psiphon pool 'DE NL FR'         set the rotation pool
-vps-psiphon accept 'DE NL'          which verdicts are acceptable
-vps-psiphon update-image [--check]  move the pinned digest to the followed tag's build
-vps-psiphon gemini [--direct]       ask Gemini now, through the tunnel or from the host
-vps-psiphon notify-test             send a test Telegram alert
-vps-psiphon speed                   throughput through the tunnel
-vps-psiphon logs / watchdog         container log / watchdog journal
-vps-psiphon uninstall               removes everything it wrote, including itself
+tunnel up: QUIC-OSSH (connected at 2026-10-29T19:24:13.851531498Z)
 ```
 
-`rotate`, `region`, `pool`, `accept` and `update-image` share a lock with the
-watchdog and the installer, so a manual command never lands in the middle of a
-check or a reinstall.
+The watchdog reads it from the client's own store of dial parameters
+(`psiphon.boltdb`), which holds, per server, the time a tunnel to it connected and its
+protocol; the time in brackets is that record's, in UTC. The store keeps one record per
+server and drops it within about a day, so this line is what keeps the protocols of past
+tunnels. The client's notices name a tunnel's protocol only when diagnostic notices are
+on, and those stay off — see what the launcher does under
+[Bad tunnels: what they turned out to be](#bad-tunnels-what-they-turned-out-to-be).
 
-## Keeping the image current
+Google's captcha wall (`302 → /sorry/index`) is not probed at all. It never justified
+a rotation — a human solves a captcha in seconds — and the probe that watched for it,
+the same search every ten minutes from the same address, was the most bot-like thing
+the watchdog did.
 
-The image is pinned by digest so it cannot change under you — which also means it
-never picks up a fix on its own. `IMAGE` is stored as `repo:tag@sha256:…`: the
-digest is what runs, the tag is what updates follow. The default follows
-`:latest`; a node installed with `--image repo:v2` keeps following `:v2`.
+For a slow tunnel the threshold is 2 failures in a row (`FAIL_THRESHOLD`) — a run, not
+a window. At the 800 KB/s floor a degraded tunnel fails every check: the one that once
+made a window necessary read 66, 434, 76, 100 and 89 KB/s, and it passed checks only
+because the floor was 100 then. A passing check between two slow ones is more often
+load swinging in the evening, and a good exit, once rotated away, is hard to win back:
+on one node it took ten rotations to find the next good tunnel, and on a test box two
+of four European exits drawn in one night were ones Google placed in Russia. On the
+first evening of the download test, 3 of 10 slow rotations on four nodes came from a
+failure, a pass and a failure: two on tunnels dying at 119–160 KB/s with first bytes
+taking seconds, one on a tunnel whose failures read 696 and 425 KB/s with a
+sub-second first byte. A run spares the third and keeps the first two one check longer.
+Its cost is a tunnel that alternates, which stays until two failures line up. The
+window used to be five checks, then three; a reinstall drops `FAIL_WINDOW` from the
+settings. Journal: `/var/log/vps-psiphon-watchdog.log`.
 
-- `vps-psiphon update-image --check` pulls the followed tag and shows whether the
-  digest moved; nothing changes.
-- `vps-psiphon update-image` switches to the new digest, restarts the tunnel (live
-  connections drop) and removes the old image.
-- `vps-psiphon update-image repo:v3` switches **and makes `:v3` the followed tag**
-  from then on. A bare digest (`repo@sha256:…`) pins that build and keeps the
-  current tag.
+The count belongs to the tunnel it was taken on: the state file keeps the container's
+start time next to it, and a tunnel started by anything — the watchdog's own rotation,
+a reinstall, `vps-psiphon rotate`, `region`, a manual restart — begins from zero. One
+rule replaces the two special cases there used to be, a reset after the watchdog's
+rotation and the installer deleting the state file. Those two missed the manual
+restarts: a fresh tunnel inherited the old one's slow reading, and one slow check of
+its own rotated it away as "2 in a row" — that is how a good exit was lost on a live
+node.
 
-A reinstall keeps the pinned digest and the followed tag. `--image repo@sha256:…`
-(no tag) on a reinstall keeps the tag followed so far.
+Checks run every five minutes, down from ten: a dead tunnel is now seen about two and
+a half minutes after it dies on average, and a slow one is rotated five minutes after
+its first failure instead of ten. Each run fetches YouTube's front page through the
+tunnel, about 800 KB — some 7 GB a month — Gemini's page and one message, about 850 KB
+— some 7 GB — and the 4 MB download, about 35 GB a month, which is noise next to the
+users' own Google traffic leaving through the same exit; the captcha probe was a
+different matter, an identical search query every time.
 
-## Alerts and metrics
+There is no cooldown between rotations. The count starts at zero after each rotation,
+so a slow tunnel always gets two checks — about ten minutes — while a decisive
+failure rotates at the first, about five minutes in. An earlier
+version held rotations 30 minutes apart; across five deployments over three weeks that
+cooldown held a rotation back 113 times and prevented none, because the failures that
+asked for it were still counted when it expired. All it did was keep a known-bad
+exit — dead, stalled, or one Google places in a denied country — for a median of ten
+more minutes.
 
-Both are off unless configured.
+Rotation is meaningful here because Psiphon exits live on heterogeneous third-party
+infrastructure — reconnecting changes both the address and the ASN.
 
-- **Telegram**: `--tg-token <bot token> --tg-chat <chat id> [--tg-thread <topic id>]` (or `VPSPSI_TG_TOKEN=<bot token>` in the environment instead of `--tg-token`, which keeps the token out of `ps` and the shell history). The watchdog sends
-  an alert on every rotation (reason, old → new exit, region step), the first
-  time an exit is seen in a denied country or refused by a target, and when a
-  rotation did not bring the tunnel back; once each when rotations start backing
-  off, when the Gemini check has settled nothing for three hours, when the
-  launcher could not edit `psiphon.config`, and when `--impersonate` is on without a build. Alerts go directly, not through the tunnel. The token is kept in
-  `/etc/default/vps-psiphon` (mode 0600) and never passed on a command line.
-  `vps-psiphon notify-test` checks the setup.
-- **Prometheus**: if `/var/lib/node_exporter/textfile_collector` exists (or
-  `--metrics-dir` points elsewhere), the watchdog writes `vps-psiphon.prom` there
-  after every check: `vps_psiphon_up`, `vps_psiphon_check_ok`,
-  `vps_psiphon_throughput_kbps`, `vps_psiphon_window_failures`,
-  `vps_psiphon_rotations_total`, `vps_psiphon_last_rotate_timestamp_seconds`,
-  `vps_psiphon_captcha`, `vps_psiphon_target_refused`,
-  `vps_psiphon_country_info{gl="XX"}`, `vps_psiphon_last_check_timestamp_seconds`,
-  `vps_psiphon_gemini_result` (0 ok, 1 refused, 2 inconclusive, 3 captcha),
-  `vps_psiphon_gemini_inconclusive_streak`, `vps_psiphon_rotation_cooldown_seconds`,
-  `vps_psiphon_inproxy_excluded`.
+### Rotating through a pool of countries
 
-The watchdog log is rotated weekly through `/etc/logrotate.d/vps-psiphon`.
+Psiphon takes **one** egress country, never a list, and rotating inside it retries
+that country's servers — the very set that is exhausted when the country is busy.
+Leaving the region empty (`auto`) does widen the choice, but it can answer from
+another continent, and the watchdog would only notice a check later.
 
-## What this copy changed
+`REGION_POOL` closes that gap on this side: every rotation advances one step
+through the list, so the retry draws on a different country while the exit stays
+inside a set you chose.
 
-| | |
+```
+bash psiphon_install.sh --region DE,NL,FR      # first entry is where it starts
+vps-psiphon pool 'DE NL FR AT'                 # or set it later
+vps-psiphon pool ''                            # back to a single fixed country
+```
+
+Keep the pool to countries near enough not to cost you the latency. Empty (the
+default) keeps rotations in `EGRESS_REGION`.
+
+Every rotation — the watchdog's and `vps-psiphon rotate` — starts the client on an
+empty config directory, as `vps-psiphon region` does, and the launcher seeds
+`psiphon.config` again from `/etc/default/vps-psiphon`. The client keeps the servers it
+knows in that directory, and with it kept a plain restart kept bringing it back to the
+same server in the country: rotations through a pool of four countries kept landing on
+the same four exits — in one journal, 13 rotations into one country over two days all
+came back to one server — and a pool with no good exit among them never left it.
+
+### Why the country check is the one that matters
+
+Google keeps its own opinion about where an address is, and that opinion can disagree
+with everyone else's. YouTube publishes it in its page source as `"GL":"XX"`, which
+costs one request and no credentials. Measured from a Finnish VPS, alongside two
+independent geolocation services and wikidot.com — which blocks Russia outright and
+therefore answers honestly:
+
+| Exit | ip-api | ipinfo | Google | wikidot.com |
+|---|---|---|---|---|
+| Psiphon, region DE | DE | DE | `DE` | 200 |
+| Cloudflare WARP | FI | FI | **`RU`** | 200 |
+| The VPS's own address, over IPv6 | FI | FI | `FI` | 200 |
+| The VPS's own address, over IPv4 | FI | FI | **`RU`** | — |
+| A Russian VPS, as a control | RU | — | `RU` | **403, "Russia not available"** |
+
+Only Google calls the WARP exit Russian. Independent geolocation says Finland, and
+wikidot serves that exit normally while refusing a genuinely Russian address — so
+this is not WARP leaking anyone's location. Google classifies those ranges that way
+for its own reasons, and changing WARP endpoints does not help, because the
+classification follows the range rather than the endpoint.
+
+⚠️ **Probe with `curl -4`, or you will measure an address nobody uses.** The last two
+rows are the same machine at the same moment, split only by which protocol the request
+left over. On a dual-stack host `getent ahosts www.youtube.com` returns the AAAA first,
+so an unflagged `curl` reads the country of the v6 address — while a Psiphon tunnel, and
+usually the traffic you care about, leaves over IPv4. That is not a hypothetical: the
+`FI` originally recorded for this VPS was an IPv6 reading, and forcing IPv4 turned it
+into `RU`, which is a supported-country failure rather than the mystery it looked like.
+Google also demonstrably rewrites an ordinary hoster address, not just a VPN provider's
+ranges, once enough traffic through it looks like it belongs somewhere else.
+
+```
+# the host itself
+curl -4 -s https://www.youtube.com/ | grep -o '"GL":"[A-Z]\{2\}"'
+
+# through the tunnel
+curl -4 -s --socks5-hostname 127.0.0.1:1080 https://www.youtube.com/ | grep -o '"GL":"[A-Z]\{2\}"'
+```
+
+`vps-psiphon status` and the watchdog are unaffected by this: both read `GL` through the
+SOCKS tunnel, so they see the exit's own address and nothing else.
+
+The consequence is therefore narrow and specific: **services gated on Google's view
+refuse a WARP exit, while services with honest IP geolocation are unaffected.**
+Psiphon is mostly consistent across both — most exits come back as the country asked
+for, from Google and from the geolocation services alike. The ones that do not are
+the subject of [A mismatch, not a country](#a-mismatch-not-a-country).
+
+**`GL` is YouTube's verdict.** Force `-4` and take it at face value for YouTube. A `GL`
+that agrees with the server's country says nothing reliable about Gemini, which runs a
+geo-check of its own — that is the next section; a `GL` that disagrees is a sign of
+trouble for all of Google's AI services and for music on YouTube.
+
+### Gemini keeps its own geo-check
+
+An exit can read as the right country to YouTube and still be refused by Gemini, and
+the reverse happens too. Measured on one day across ten addresses, all logged out:
+
+| Address | YouTube `GL` | Gemini |
+|---|---|---|
+| A Psiphon exit held for six days | `NL` | **refused, error 1060** |
+| Four other Psiphon exits | `NL`, `DE` | replies |
+| A Finnish VPS's own address, IPv4 | **`RU`** | replies, and places it in Finland |
+| Another Finnish VPS's own address | `FI` | replies, and places it in Finland |
+| A Dutch VPS's own address | `NL` | replies |
+| Two Russian VPSes | `RU`, one not read | **refused, error 1060** |
+
+The first row is the failure no country check can see: the tunnel fast, every check
+green, and Gemini refusing it for days until its users noticed. The third row is the
+mirror image.
+
+Chatting without an account is part of Gemini — logged-out messages are answered by a
+lighter model — so it can simply be asked: fetch the page for its session fields and
+cookies, send one message. A serving address replies and states the country Gemini
+places it in; a refused one returns error 1060 and no reply. Every refused address
+above gave 1060 and every serving one replied, which is why one refusal is enough.
+
+The answer can take a minute or more, and through the SOCKS5 Psiphon's servers close a
+connection after 30 seconds without a byte. So the check goes by the packet path, where a
+silent connection is not cut, and waits two minutes at most; the exit is the same. Until
+1.4 it went through the SOCKS5 and held the message open with a second request on the same
+HTTP/2 connection, its body trickling one byte every two seconds; before that, every answer
+slower than 30 seconds, a reply or a refusal alike, reached the check as nothing at all. A
+long answer can open with a frame that is not a reply, so 1060 is read first, and only a
+reply that names a place counts as served.
+
+```
+vps-psiphon-gemini-check            # through the tunnel
+vps-psiphon-gemini-check --direct   # from the host's own address
+```
+
+Exit status 0 means served, 1 refused, 2 inconclusive, with `--impersonate-gemini` 3 a captcha
+(next section), and 4 a denied country behind the captcha
+([The captcha on the anonymous message](#the-captcha-on-the-anonymous-message)). The watchdog asks at every check and rotates on a refusal;
+`vps-psiphon status` asks as well. What tells an address problem apart from your
+account: an account-level restriction follows you from exit to exit, while this one
+disappears the moment the exit changes.
+
+### A captcha that cannot be solved
+
+Not every node sends all of Google through the tunnel. A popular setup sends only
+Gemini there and lets YouTube and `www.google.com` leave from the node's own address:
+where Google places that address in Russia, YouTube comes without ads (and without part
+of its music videos), while Gemini still needs a clean exit. That split has a failure
+of its own.
+
+Google can flag an exit for browsers alone. Gemini then answers a browser on that exit
+with a redirect to its captcha on `www.google.com/sorry`, and the captcha remembers the
+address it was issued for. Opened from that same address, it is an ordinary captcha
+that can be solved. Opened from any other address it offers nothing to solve — only
+"Please try your request again later" and a line `IP address: <opener> ≠ <flagged>` —
+and in the split setup `www.google.com` leaves from the node's address, not the
+exit's. Gemini stays closed to everyone on that exit until the exit changes. The node's
+own IPv6 address is a different address too, so a split by protocol does not help.
+
+The watchdog does not see it on its own. On one such exit, measured within a few
+minutes:
+
+| Request to `gemini.google.com` | Answer |
 |---|---|
-| **Digest-pinned default image** | upstream ships `:latest`, which re-resolves on every pull — the code on your node can change with no local edit and no announcement. `--image` still accepts a moving tag, with a warning. |
-| **Container ceilings** | `--memory 512m`, `--pids-limit 256`, log rotation caps. On a 1 GB node the OOM killer reaches for the largest process, and that is xray, not psiphon. Overridable via `--memory` / `--pids-limit`. |
-| **`routing`** | prints the panel rules the outbound is useless without, UDP handling included. |
-| **`verify`** | answers "is this reachable from outside" in a way TCP-connect probes cannot. |
-| **Input checks** | every flag is validated before anything is written; country codes are normalised. |
-| **Reinstall keeps state** | region, published address, container ceilings, image, tuning and alerts survive a re-run instead of silently resetting. |
-| **Watchdog fixes** | a timed-out transfer is judged as slow, not as a dead tunnel; `status` applies the deny-list like the watchdog does; one lock for the watchdog and manual commands. |
-| **Target checks** | the services the exit is for (`PROBE_URLS`) are fetched through it; a 403/451 rotates — Google refuses single exits per service while the other checks read green. |
-| **From upstream 1.2–1.3** | the Gemini check with the 1060 refusal and the held-open answer, `--impersonate`, the in-proxy exclusion with tactics off, failures counted per tunnel, a fresh draw of servers at every rotation, regions written at every start — see the sections above, and [CREDITS.md](CREDITS.md). |
-| **Fault tolerance around them** | a reply without a place counts as served; an older curl degrades the check instead of breaking it; a stale Gemini check alerts; in-proxy kept out by tactics off alone, without the protocol list that can stop the client; the launcher never fails a start over its own edits; back-off for futile rotations; curl-impersonate installed root-owned whatever the archive says; a reinstall is not blocked by a curl-impersonate download it did not ask for; the watchdog unit is cut off after 15 min instead of hanging its timer. |
-| **`update-image`, alerts, metrics** | moving the digest pin in the open; Telegram alerts; node_exporter metrics; log rotation. |
-| **Tests and CI** | `bats tests` and `tests/lint.sh` (shellcheck, generated scripts included) run on every push. |
+| plain curl through the flagged exit, with or without a browser's headers | the page |
+| a browser's TLS handshake through it (Chrome, Firefox or Safari, via curl-impersonate), with or without a browser's headers, over HTTP/2 or HTTP/1.1 | `302` to `/sorry` |
+| the same browser handshake through four other exits | the page |
 
-The exit-quality watchdog itself — the reason to choose this family of scripts at
-all — is upstream's design; the changes above fix and extend it. The one new
-judgement, target refusals, asks upstream's own question — is this exit still worth
-having — of the services it is actually used for.
+The handshake decides. Through the same exit `www.google.com`, search and YouTube were
+served as usual; only Gemini redirected. A browser handshake had got the page through
+that exit right after it came up, so the exit was flagged while in use.
 
-## Choosing an exit country
+`--impersonate-gemini` installs [curl-impersonate](https://github.com/lexiforest/curl-impersonate),
+its latest release, and the Gemini check sends its page request and its message with
+the newest Chrome it knows. A redirect of the page to `/sorry` is exit status 3, and the
+watchdog rotates at once. No request is added: they are the requests the check sends
+anyway, only the handshake differs.
 
-Psiphon does not operate exits everywhere. The regions actually on offer can be
-read from the server list the client itself downloads:
+A redirect of the message alone is logged —
+`inconclusive (the page passed; a browser's anonymous message was sent to /sorry)` — and
+never rotates. The check's message is anonymous, sent without an account, while the
+captcha `--impersonate-gemini` was built for is one that locked users out of Gemini. On one exit the
+anonymous message went to `/sorry` on every check for hours, and Gemini kept serving
+its users through that exit all the while; that captcha has not been shown to reach a
+user. Until 1.4 the message went by plain curl even with the switch on, which
+a contributor, zeroo011, pointed out
+([PR #6](https://github.com/Chara-Freedom/vps-psiphon/pull/6)): on five of the six
+exits where he tried it, a browser got the page and its anonymous message was sent to
+`/sorry`. Without `--impersonate-gemini` the message still goes by plain curl, and its
+`/sorry` is logged as `inconclusive (StreamGenerate sent to /sorry)`: a captcha for
+curl's handshake says nothing about what a browser gets.
 
-```bash
-strings -a /opt/vps-psiphon/config/ca.psiphon.PsiphonTunnel.tunnel-core/datastore/psiphon.boltdb \
-  | grep -oE '"region":"[A-Z]{2}"' | sort | uniq -c | sort -rn
+Leave it off where all of Google goes through the tunnel, as by default. There
+`www.google.com` leaves from the same exit and the captcha can be solved — in one test
+the flagged address was even let back to Gemini without one — so rotating would throw
+away a usable exit. A captcha on the node's own address, where YouTube leaves directly,
+is not the tunnel's and is not checked.
+
+The build is checked against the sha256 digest GitHub publishes for it. The release and
+its digest are read from the release page on github.com, not from the GitHub API: the
+API's anonymous limit is 60 requests an hour per address, and an exit shares its
+address with everything its users run — on one busy exit 26 of the 60 had been spent
+within the hour, by others. That page is markup rather than a contract, and a newer
+release may be renamed or broken, so when the latest cannot be read, fetched, verified
+or run, a known-good release pinned in the installer, its digests written in, is taken
+instead (`v2.3.2` at the time of writing; Google's flag answers any browser's
+handshake, so an older Chrome serves as well). If that fails too — GitHub unreachable,
+say — a first install stops before changing anything, and a reinstall keeps the build
+it already has.
+
+### The captcha on the anonymous message
+
+The check's message is anonymous, and Google often sends it to its captcha. Then Gemini's
+own answer — a reply or 1060 — is out of sight, and the check reads inconclusive. Measured:
+
+| | Checks | Message sent to `/sorry` |
+|---|---|---|
+| Seven tunnels' watchdog logs, 2026-11-13 to 2026-12-01 | about 35 000 | 15 383 (44%); on one tunnel 71–86% a day in the last week |
+| New tunnels in NL drawn one after another, 2026-12-01, 17 different exits | 37 | 34; Gemini replied twice, one page went unanswered |
+
+Users were served meanwhile: on an exit where every check for hours ended in that captcha,
+Gemini kept serving the people routed through it. What is behind the captcha the logs show
+where it lifted: on 40 tunnels the captcha came and went, and the next verdict was a reply
+30 times and a refusal never. 1060 itself was rare — three times in those 18 days, each on
+a tunnel without the captcha. Whether plain curl and a browser's handshake see the message
+differently, two comparisons say no: both got a reply on one exit, and both got the captcha
+on the other.
+
+A refusal can still hide behind it. A contributor, zeroo011, saw Gemini tell him, signed in,
+that his country was not supported while the watchdog read inconclusive. On two such exits
+Google Search placed the address in Iran and in Russia — in the `lang` attribute of its
+front page, `lang="en-IR"` and `lang="en-RU"` — while YouTube and Psiphon both said the
+Netherlands ([PR #6](https://github.com/Chara-Freedom/vps-psiphon/pull/6)). So when the
+message meets the captcha, and only then, the check reads that attribute from
+`www.google.com/?hl=en` by the same path. A country in `DENY_REGIONS` is exit status 4,
+`DENIED`, and the watchdog rotates at once. Any other is logged beside the verdict —
+`inconclusive (StreamGenerate sent to /sorry; Google Search: NL)` — and decides nothing; a
+bare `lang="en"`, as on US exits, names no country. Among the 37 exits above, Search read
+the Netherlands on every one it answered, the address the contributor had seen read
+`en-RU` included.
+
+### The captcha on YouTube
+
+YouTube has a captcha of its own: on a flagged exit the page of a video is redirected to
+`www.google.com/sorry`. Measured on 2026-12-02, each exit asked for the page of the
+newest video on YouTube's own channel:
+
+| Request | Exits | Video page redirected to `/sorry` |
+|---|---|---|
+| plain curl | 13 | 1 |
+| a browser's TLS handshake (curl-impersonate) | 13 | the same 1 |
+
+On that exit, asked five times over seven minutes, the page of the current video went to
+`/sorry` every time, while the page of the oldest video on YouTube, asked four times in
+between, kept loading — so the check takes a current video, not a fixed one. The YouTube
+front page answered on every exit. In the same hour a browser opening Gemini's page was
+sent to `/sorry` on each of 11 exits drawn in the US for seven tunnels within ten
+minutes, and on 2 of 6 other exits.
+
+`--impersonate-youtube` makes the watchdog look for it. At every check it reads the feed
+of YouTube's own channel (about 17 KB) for the newest video, opens that video's page with
+the newest Chrome curl-impersonate knows, through the SOCKS5, and reads only the response
+head. A redirect to `/sorry` — of the feed or of the video — is exit status 3, and the
+watchdog rotates at once; 0 is a page served, 2 anything else, which never rotates, and 5
+a missing curl-impersonate. A page saying "Sign in to confirm you're not a bot" is not
+the captcha and judges nothing: for a visitor without an account it showed for both kinds
+of request on 8 of 9 exits checked that day.
+
+```
+vps-psiphon-youtube-check
 ```
 
-At the time of writing that yields 26 countries — `CA US DE GB NL FR SE IT PL IN
-JP SG RS AU AT BE IE ES CH DK CZ NO RO LT ID BR`. Asking for one that is not
-there leaves the watchdog rotating forever without ever matching. Notably absent:
-the Caucasus and Central Asia, so Armenia, Georgia and Kazakhstan are not
-reachable this way.
+It is independent of `--impersonate-gemini`: either can be on alone, and both share one
+curl-impersonate build.
 
-## Warnings worth repeating
+### AI Studio keeps a third one
 
-**Do not install this inside the country you are bypassing censorship from.** The
-Psiphon client emits recognisable circumvention traffic. Under DPI it is both
-blockable itself and a way to fingerprint the server hosting it. It belongs on a
-foreign node you already reach by some other transport.
+Google AI Studio can refuse an exit that Gemini serves: the page opens, and the model
+list fails with *"Failed to list models: User location is not supported for the API
+use."* The verdict belongs to the exit, so it comes and goes as exits rotate, and two
+servers can disagree at the same moment.
 
-**Running the image by hand is not equivalent, and the difference is called an
-open proxy.** Inside the container psiphon binds `0.0.0.0`, so a plain
-`docker run -p 1080:1080` publishes SOCKS5 — and the HTTP proxy with it — on every
-address of the host, unauthenticated. This installer never publishes on a
-wildcard; a `--bind` you type yourself is honoured as given, and defending that
-address is then yours to do.
+It is not the Gemini API's check, although the wording is the API's. The message comes
+from the page's own model-list request, which only runs for a signed-in account —
+logged out, the page is nothing but a redirect to sign-in. The public API, called with
+a key through the very same exits, answered every one of them, including exits YouTube
+places in Russia. So there is no anonymous way to ask, and vps-psiphon does not ask. It
+does not need to: the exits AI Studio refuses are the ones the next section is about,
+and a manual `vps-psiphon rotate` covers the rest.
 
-## Development
+### A mismatch, not a country
+
+Fifty-nine exits (55 distinct addresses) in one night, each checked four ways — Google's
+verdict, Gemini, AI Studio through a throwaway signed-in account, and the country
+Psiphon reports for the server it connected to:
+
+| Exit | Exits | Gemini or AI Studio broken |
+|---|---|---|
+| Google's verdict matches the server's country (FR, NL, DE) | 39 | 7 |
+| Genuine US — the server in the US, and Google says US | 8 | 0 |
+| Google says `US` for a server in FR, NL or DE | 6 | **6** |
+| Google says `RU` for a server in FR, NL or DE | 6 | 6 |
+
+The seven in the first row are refused by Gemini itself (error 1060), and the Gemini
+check rotates them away. A `RU` verdict is a mismatch in name only: Google calls the
+exit Russian, the refusal follows from that alone, and the denied-country check catches
+it first. The `US` row is the real finding — a supported country, and broken every
+time, while YouTube's pages keep loading and nothing else notices. A `US` verdict on a
+European server looked like a harmless rewrite and was once accepted by default for
+that reason — but genuine US exits work; what breaks is the disagreement. So the
+watchdog compares Google's verdict with the country Psiphon reports and rotates on a
+mismatch, and there is no list of acceptable verdicts at all.
+
+By provider, DigitalOcean's servers in Germany fared worst that night — 9 of 11
+broken, mismatched or refused — and Akamai's best, 7 of 7 fine. Psiphon does not let
+you choose the provider, so that is information, not a setting.
+
+### What a mismatch does to YouTube
+
+One such exit was held and used through a signed-in browser: a European server placed
+in Germany by Psiphon, by independent geolocation and by Google's own cookie-consent
+page, while YouTube's `GL` read `US`. Gemini and AI Studio refused it, and watch pages
+asked for a captcha — that came with the address, since the first request for a watch
+page was sent to it whether signed in or not. A video blocked in Russia played. But
+YouTube Music answered *"YouTube Music is not available in your area"*, and a whole set
+of music videos showed a bare *"Video unavailable"* without naming any rights holder.
+
+One of those videos lists 118 countries in its own `availableCountries`, the US and
+Germany among them — and Russia too. So whatever country the licensing layer placed the
+address in, it was neither of the two it had every reason to be, and for that video the
+exit was worse than Russia. The video that played is allowed everywhere except Russia,
+so it shows only that the address was not placed in Russia. The same bare *"Video
+unavailable"* is familiar from Tor exits.
+
+The two symptoms turn out to be one. The blocked video is an art track generated for a
+*"… - Topic"* channel, and its 118 countries are almost exactly the
+[120 where YouTube Music is available](https://support.google.com/youtubemusic/answer/6313540)
+— the lists differ only in a few dependent territories. So the licensing layer placed
+the address outside YouTube Music's market, which switches off YouTube Music and the
+music licensed for it at once, and no rights holder is named because none blocked
+anything.
+
+The mismatch rotation therefore protects more than the AI services: it also keeps music
+playing.
+
+### Optional settings
+
+These live in `/etc/default/vps-psiphon`. That file is sourced by the shell, so **any
+value containing spaces must be quoted** — unquoted, everything after the first space
+is run as a command.
+
+| Setting | Effect |
+|---|---|
+| `MIN_THROUGHPUT_KBPS=800` | throughput floor in KB/s: the rate of the watchdog's download after its first byte, or of the YouTube page at `BULK_TEST_MB=0`. One value for every node; change it only for a node that genuinely cannot reach it. `0` disables the check |
+| `BULK_TEST_MB=4` | size of that download, MB; about 35 GB a month at 4. `0` judges the page instead, at no extra traffic |
+| `TUNNEL_POOL_SIZE=1` | legacy: tunnels kept open at once, 1-32; applies from the next restart (`systemctl restart vps-psiphon`) |
+| `REGION_POOL='DE NL FR'` | countries each rotation advances through; empty pins rotations to `EGRESS_REGION` |
+| `DENY_REGIONS='RU BY IR SY CU KP CN VE'` | countries the exit must never be in. Checked first, in every mode; empty disables it |
+## Measurements
+
+VPS in Finland (Hetzner, 12 CPU / 64 GB), August 2026, exit region DE.
+
+**There is no rate limit.** The server reports `TrafficRateLimits: {downstream: 0,
+upstream: 0}` with `ActiveAuthorizationIDs: []`. One gigabyte through a single
+stream in twenty 50 MB blocks came out flat at 20.8–23.0 Mbit/s — first block
+22.91, twentieth 22.93. No knee where `ReadUnthrottledBytes` would run out. A paid
+subscription is not needed to lift a limit that is not applied.
+
+| What | Value |
+|---|---|
+| Single stream | ~23 Mbit/s, steady across 1 GB — at Psiphon's default window, see below |
+| 8 streams aggregate | 196 Mbit/s on one German exit, 53 on another |
+| Upload, 4 streams | 62 Mbit/s |
+| TTFB to DE/NL | 0.12 s |
+| TTFB to SG | 0.8–1.1 s. One connection carried 1.6 Mbit/s at Psiphon's default window and 3.3–3.7 MB/s — about 28 Mbit/s — at the current 1 MB one, see [The window per connection](#the-window-per-connection) |
+| Reconnects | none across the whole run, exit IP never changed |
+| UDP | `UDP ASSOCIATE` → `REP=7 COMMAND NOT SUPPORTED`; `CONNECT` → `REP=0` |
+
+Exit region sets the ceiling of one connection, since that ceiling is the window over
+the round trip. Measured from Europe at the 1 MB window, one connection carried
+25–31 MB/s through NL and FR exits, 5.6–9.5 MB/s through US exits and 3.3–3.7 MB/s
+through SG, each over a TCP tunnel: a far region costs speed, but at this window it no
+longer makes an exit unusable, as it did at 128 KB. Tunnels over UDP ran slower than
+that in the same night — 2.2–6.9 MB/s to the US. The individual server within a region
+matters too — aggregate differed fourfold between two German exits.
+
+### The window per connection
+
+Every connection through the tunnel is one SSH channel, and Psiphon gives each channel
+a window of 4 × 32 KB = 128 KB by default. The window is how much the Psiphon server may
+send down the channel before the client on the VPS allows it to send more. Once the
+server has sent a full window it waits: the data has to reach the VPS and the grant has
+to come back. That wait is the round trip (RTT), meaning the one between the VPS and the
+Psiphon server, not the one to the site. Hence the ceiling: a connection moves at most
+a window per round trip, however idle the tunnel is.
+
+In practice less than a window is in flight. The client returns the window in batches
+rather than after every piece, a rule Psiphon takes from OpenSSH: a grant goes out once
+more than three 32 KB packets or more than half the window are unreturned. Against
+OpenSSH's 2 MB window that is nothing, but at 128 KB the window comes back every
+64–96 KB, so on average 32–48 KB has reached the VPS without being returned yet and
+~80–96 KB is left in flight. On two nodes with different round trips a connection held
+the same ~75 KB in flight, the signature of a fixed window — ~20 Mbit/s over a 30 ms
+tunnel; the batches account for most of the gap to 128 KB. That is the single-stream
+figure above. Psiphon keeps the window small on purpose: its client serves one person,
+and a large window lets one bulk download queue ahead of everything else on the shared
+SSH connection.
+
+The launcher sets `SSHChannelWindowSize` to 32 (1 MB). Measured on a test box, exits in
+DE, round trip held at ~30 ms, two runs per value on a different server each time (one
+broken server each at 128 KB and 2 MB left out):
+
+| Window | One connection | Small request, idle → behind 8 downloads |
+|---|---|---|
+| 128 KB (Psiphon's default) | 21 Mbit/s | 100 → 101 ms |
+| 512 KB | 35–45 Mbit/s | 210 → 260, 260 → 265 ms |
+| 1 MB | 110–300 Mbit/s | 99 → 102, 92 → 95 ms |
+| 2 MB | 260–290 Mbit/s | 109 → 160 ms |
+| 4 MB | 65–550 Mbit/s | 95 → 106, 108 → 250 ms |
+
+At 1 MB one connection got several times faster and nothing else waited longer; from
+2 MB a small request behind the downloads began to wait. It matters for whatever moves
+a lot through one connection, and YouTube is the usual case: with QUIC unavailable a
+player typically takes video and audio from one host over one connection. 1080p at 60
+frames runs at roughly 5–9 Mbit/s, and the player keeps a margin above the bitrate it
+picks, so it lands right at the default window's ceiling — ~20 Mbit/s at 30 ms, ~10 at
+60 ms — and drops quality on any slower server. 1440p and 4K sit above that ceiling
+outright. It changes nothing for Gemini, whose answers are small. The YouTube page the watchdog fetches rose only
+1.3–1.7x: it is smaller than the window, which is also why the watchdog now judges a
+larger download instead — see the slow-tunnel check.
+
+### Bad tunnels: what they turned out to be
+
+Most of what the watchdog has had to rotate on busy exits — tunnels that report
+themselves connected and carry nothing, and tunnels that crawl at a few hundred KB/s —
+turned out to have one cause: Psiphon's in-proxy tunnels, which Psiphon's own servers
+had started to put first. The way there took several wrong turns. They are kept here,
+because each looked right at the time and the measurements behind them still stand.
+
+1. **The window per connection** (August–September 2026). One connection was capped
+   at about 20 Mbit/s by Psiphon's 128 KB channel window; the launcher sets 1 MB — see
+   [The window per connection](#the-window-per-connection). Real and fixed, but it
+   limits a connection, not a tunnel.
+2. **The page test** (September). The watchdog judged the YouTube page, which reads a
+   queue as slowness; it judges a 4 MB download now — see the slow-tunnel check.
+3. **The number of tunnels** (October). Rotations piled up on two exit hosts, dozens a
+   day. A pool of three tunnels in one instance (`--tunnel-pool`) ran for a week against
+   a single tunnel on a twin host: rotations for a dead SOCKS fell from 11 to under 3 a
+   day, while the share of slow checks did not move beyond noise. It treated the
+   symptom — a dead member was carried by the other two — and is legacy now.
+4. **The host's port** (October). Published here as the cause, and wrong. The two hosts
+   shared an "up to 1 Gbit/s" port that ran at its guaranteed 100 Mbit/s on average,
+   and when their users moved to another host, slow checks on one of them fell from 24%
+   to 0% within a day. The conclusion rested on load slowing the tunnels down, and it
+   barely does: on that host, tunnels that lived an hour or more — direct ones, almost
+   all — had 3–8% of their checks below the floor under that load, against 0.3%
+   without it. The quiet day after the move ran on one direct tunnel that came up
+   before the users left; with no rotation, nothing new was drawn.
+
+**What it was.** Psiphon's servers send each client *tactics*: parameters for the
+client's network — timeouts, protocols and the like — that let Psiphon adapt to
+blocking which changes by the week. The client applies them on top of its own config.
+In October the tactics these exits received put in-proxy first: `InitialLimitTunnelProtocols`
+set to `INPROXY-WEBRTC-SSH`, `INPROXY-WEBRTC-OSSH` and `INPROXY-WEBRTC-QUIC-OSSH` for the
+first 10 candidates (`InitialLimitTunnelProtocolsCandidateCount`) of every tunnel
+establishment — the container's start, and every reconnect inside it. The dead tunnels
+began to pile up in the first week of October; the parameters themselves were read from
+the clients' stores at the end of the month.
+
+An in-proxy tunnel does not go to a Psiphon server directly. A broker, reached through
+a CDN, pairs the client with a volunteer's proxy — Psiphon Conduit, running on someone's
+phone or home computer — and the tunnel runs over WebRTC, on UDP, to that device and
+from there to the server. That is what lets a user behind a censor reach Psiphon at
+all, and for such a user it is a sound design. An exit is the opposite case: its network
+is open, and its one tunnel carries a whole host's traffic, which a volunteer's link
+rarely can.
+
+Under that load in-proxy tunnels almost always either died within about five minutes —
+the client still reporting a connected tunnel while SOCKS answered nothing — or crawled
+at 100–400 KB/s. Of some sixty whose protocol is known, one lasted for hours, and one
+held 9–11 MB/s for its first twelve minutes and was down to 1.2 MB/s at the next check:
+a lottery decided by the volunteer's link, with few winning tickets. Without that load
+in-proxy works — on an idle test box one in-proxy tunnel held a median of 7.9 MB/s for
+two days and never fell below the floor. Direct tunnels (`SSH`, `OSSH`, `QUIC-OSSH`, `TLS-OSSH`) carried megabytes a
+second for hours. A rotation is a restart, and a restart is a new establishment, so
+each rotation drew in-proxy again: a storm went on until a direct tunnel came up by
+chance. On one exit host, over the one day for which every tunnel's protocol is known,
+checks on in-proxy tunnels fell below the floor 78% of the time (median 312 KB/s) and on
+direct ones 12.5% (median 3074 KB/s); from the week in-proxy took hold, 75–90% of that
+host's checks below the floor came from tunnels that lived under an hour. A host with a
+dedicated 10 Gbit/s port went through the same storm one evening, 15 of its 16 tunnels
+in-proxy — no port would have helped. UDP as such is not the problem: `QUIC-OSSH`
+tunnels held for more than a day.
+
+The protocol of a past tunnel was read from Psiphon's store of dial parameters
+(`psiphon.boltdb`: a `LastUsedTimestamp` and a `TunnelProtocol` per server, a day or so
+deep) and, live, from the sockets: an in-proxy tunnel has no TCP connection to a Psiphon
+server at all, only UDP, plus a few kilobytes to the CDN. The watchdog now logs the
+protocol of every tunnel that comes up, so the next such change shows in the journal on
+the first day.
+
+**What the launcher does.** In tunnel-core the client's config is applied first and the
+tactics on top, so a protocol limit in `psiphon.config` alone is overridden. The
+launcher therefore writes, at every start:
+
+- `"DisableTactics": true` — no tactics are requested or applied;
+- `"LimitTunnelProtocols"` — the protocols Psiphon itself offered these exits, minus
+  the three in-proxy ones.
+
+Diagnostic notices are left at Psiphon's default, off. They are the only notices that
+name a tunnel's protocol, but on a busy exit they ran to about 25 MB a day — 140 lines a
+minute under some 700 connections, nearly all of them `port forward failures`, one per
+user connection that failed through the tunnel, which the client has no switch to
+silence alone. That is hundreds of times what the watchdog itself writes, so the
+watchdog takes the protocol from the client's store instead (`tunnel up` under
+[The watchdog](#the-watchdog)).
+
+`InproxyTunnelProtocolSelectionProbability`, which the tactics also set, is not read by
+the client at all, and `InproxyAllowClient` is a server-side parameter; neither switches
+in-proxy off. Turning tactics off gives up everything else they tune as well — they
+exist for censored networks, and an exit does not sit on one.
+
+Psiphon's tactics and its in-proxy network serve the people they were built for, and
+serve them well. An exit server carrying a host's traffic is simply not that case.
+
+## Pitfalls
+
+- **`ListenInterface` is load-bearing.** The client runs on the host's network, and the
+  image's config template says `"ListenInterface": "any"` — every address the host has,
+  an open proxy. The launcher writes the interface of `BIND` at every start and does not
+  start the client unless the file carries exactly that one value; the installer then
+  checks that nothing of the client's listens anywhere else, and stops the service if
+  it does. Keep it in mind if you edit by hand.
+- **Since 1.4 nothing is published through docker.** The client listens on the host
+  itself, so a host firewall applies to its ports like to any other, and a
+  `DOCKER-USER` rule written for an older install has nothing left to filter.
+  `ss -tlnp | grep 1080` should show your `BIND` address, never `0.0.0.0` or `[::]`.
+- **Nothing but traffic from the tun address may be routed into the device.** Psiphon's
+  server takes the client's address from the first packet of a session and answers
+  there; a packet with another source address arriving first leaves the packet path
+  dead for that session — see [SOCKS and the packet path](#socks-and-the-packet-path).
+  A default route into the device does exactly that.
+- **The SOCKS5's traffic is not counted apart.** On the host's network the container has
+  no interface of its own, so `status` no longer shows the tunnel's traffic.
+- **Before 1.3 an empty region was not auto.** The image's config template carries
+  `"EgressRegion": "SG"`, and the image replaces it only with a value that is not
+  empty, so an empty `EGRESS_REGION` exited through Singapore. Since 1.3 the launcher
+  writes both regions from `/etc/default/vps-psiphon` into `psiphon.config` on every
+  start; an empty one is written as empty, which Psiphon reads as any country.
+- **`--bind-loopback` requires the xray container to use host networking.**
+  Loopback exists separately inside every namespace, so from a bridged container
+  `127.0.0.1` names that container, not the tunnel. The default gateway address
+  carries no such ambiguity and needs nothing changed about xray. The script checks
+  and warns.
+- **Moving the listening address is two edits, not one.** The installer rewrites
+  its own files; the outbound lives in your panel, out of its reach. Until both are
+  done the tunnel is up, every check reads green, and it carries nothing.
+- **`TargetServerEntry`** in the Psiphon config pins one specific server, but it
+  collapses the pool to size 1 with no failover and removes the ability to move
+  off an unusable exit. Only the region is pinned here.
+
+## Uninstall
 
 ```bash
-bash tests/lint.sh   # shellcheck: the installer and the scripts it generates
-bats tests           # no root, docker or systemd needed — everything is stubbed
+vps-psiphon uninstall
 ```
 
-## License
+Removes the units, the container, the image, the packet path (its device, rule and
+routing table), the config directory (with
+curl-impersonate, if it was installed), the watchdog log and state — and finally
+unlinks itself, so nothing is left to clean up by hand. It
+then checks the disk and, if anything survived, names it and exits non-zero.
 
-MIT — see [LICENSE](LICENSE). Original copyright retained, as it requires.
+Each instance removes only itself: `vps-psiphon-2 uninstall` leaves the first one
+running, and the image stays while any instance still uses it.
+
+## Contributing
+
+Pull requests go to the `dev` branch; `main` is brought up to `dev` at each release.
