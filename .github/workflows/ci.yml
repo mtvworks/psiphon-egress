@@ -18,3 +18,13 @@ jobs:
         run: bash tests/lint.sh
       - name: bats
         run: bats tests
+
+  # The installer only ever runs as root on a real host, which no test above does. This
+  # runs it for real on the runner, with docker, systemctl, curl, ip and ss stubbed, and
+  # then checks what it wrote, what a reinstall keeps and what uninstall removes.
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: the installer, run as root against stubs
+        run: sudo bash tests/smoke.sh

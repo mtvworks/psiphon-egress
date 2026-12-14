@@ -1,56 +1,57 @@
 #!/usr/bin/env bash
-# psiphon-egress — Psiphon egress for an xray/remnawave node.
+# vps-psiphon — Psiphon egress for an xray/remnawave node.
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/mtvworks/psiphon-egress/main/psiphon_install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/main/psiphon_install.sh)
 #
-# Derived from Chara-Freedom/vps-psiphon (MIT) — see CREDITS.md. What this copy
-# adds over its parent: the default image is digest-pinned rather than :latest,
-# the container carries memory/pids/log ceilings, `routing` prints the panel
-# rules the outbound alone is useless without, and `verify` answers "is my SOCKS
-# reachable from outside" in a way TCP-connect probes cannot.
+# The tunnel runs as a container on the host's network. One tunnel serves two paths to
+# xray: a SOCKS5 on a host-private address, and a packet path — a tun device xray sends
+# into by binding a connection to the device's address. Both leave from the same exit.
+# Psiphon's servers close a SOCKS connection after 30 s without a byte; the packet path
+# has no such cut. systemd owns the lifecycle, and a watchdog rotates the tunnel when
+# the exit stops being usable.
 #
-# The tunnel runs as a container; its SOCKS5 is published on a host-private
-# address and handed to xray through a four-line outbound. systemd owns the
-# lifecycle, and a watchdog rotates the tunnel when the exit stops being usable.
-#
-# Installs:
-#   /etc/default/vps-psiphon              parameters
-#   /usr/local/sbin/vps-psiphon-run       container launcher (systemd ExecStart)
-#   /usr/local/sbin/vps-psiphon-watchdog  liveness + burned-exit detector
-#   /usr/local/sbin/vps-psiphon-advance-region  walks REGION_POOL on each rotation
+# Installs, for the first instance (--instance N adds -N to every name below: each
+# instance is a separate tunnel with its own files, units and CLI):
+#   /etc/default/vps-psiphon                    parameters
+#   /usr/local/sbin/vps-psiphon-run             container launcher (systemd ExecStart);
+#                                               brings up the tun device vps-psiphon,
+#                                               10.9.N.2, and the rule that routes it
+#   /usr/local/sbin/vps-psiphon-watchdog        liveness + burned-exit detector
 #   /usr/local/sbin/vps-psiphon-gemini-check    asks Gemini itself whether it serves the exit
-#   /usr/local/sbin/vps-psiphon           management CLI
-#   /etc/systemd/system/vps-psiphon.service
-#   /etc/systemd/system/vps-psiphon-watchdog.service + .timer
-#   /opt/vps-psiphon/config               psiphon's own config and server list
-#   /opt/vps-psiphon/curl-impersonate     with --impersonate: a browser build of curl
-#   /var/log/vps-psiphon-watchdog.log     watchdog journal
-#   /var/lib/vps-psiphon-watchdog.state   watchdog counters
-#   /var/lib/vps-psiphon-watchdog.seen    the last tunnel the watchdog logged
-#   /var/lib/vps-psiphon-run.state        what the launcher made of the last start
+#   /usr/local/sbin/vps-psiphon-youtube-check   with --impersonate-youtube: asks YouTube
+#                                               whether a browser is sent to its captcha
+#   /usr/local/sbin/vps-psiphon-advance-region  walks REGION_POOL on each rotation
+#   /usr/local/sbin/vps-psiphon                 management CLI
+#   /etc/systemd/system/vps-psiphon.service, vps-psiphon-watchdog.{service,timer}
+#   /opt/vps-psiphon/config                     psiphon's own config and server list
+#   /opt/vps-psiphon/curl-impersonate           with --impersonate-youtube or
+#                                               --impersonate-gemini: a browser build of curl
+#   /var/log/vps-psiphon-watchdog.log           watchdog journal
+#   /var/lib/vps-psiphon-watchdog.state         watchdog counters
+#   /var/lib/vps-psiphon-watchdog.seen          the last tunnel the watchdog logged
 #
-# `vps-psiphon uninstall` removes all of those, the container, the image and itself.
+# `vps-psiphon uninstall` removes all of those, the tun device and its rule, the
+# container, the image and itself.
 set -euo pipefail
 
-# Digest-pinned by default. The parent project ships :latest, which re-resolves on
-# every pull: the code running on the node can change without a single local edit,
-# and nothing announces it. A digest is reproducible — `--image ref:tag` still
-# accepts a moving tag for anyone who wants one, with a warning.
+VERSION=1.5
+# Digest-pinned by default. Upstream ships :latest, which re-resolves on every pull: the
+# code running on the node can change without a single local edit, and nothing announces
+# it. A digest is reproducible — `--image ref:tag` still accepts a moving tag, with a
+# warning.
 IMAGE_DEFAULT_DIGEST="sha256:26bb31230f2c99defcb4f1e3d912037aeba0971333a17eb55b37f3e5bf7f69c0"
 IMAGE_DEFAULT="swarupsengupta2007/psiphon:latest@$IMAGE_DEFAULT_DIGEST"
 # Asked for (flag or environment) or not: an image moved on by `vps-psiphon
 # update-image` must survive a reinstall, not be rolled back to the digest shipped here.
 IMAGE_SET=0; [ -n "${IMAGE:-}" ] && IMAGE_SET=1
 IMAGE="${IMAGE:-$IMAGE_DEFAULT}"
-NAME="${NAME:-vps-psiphon}"
 
-# Container ceilings. A tunnel that leaks must not take the node down with it: on a
-# 1 GB VPS the OOM killer picks the largest process, and that is xray, not psiphon.
-# Steady state measured across three nodes is 8-22 MiB, so 512m is ~25x headroom and
-# still a ceiling. json-file logging is unbounded by default and psiphon is chatty
-# on every dial, hence the rotation caps.
-# Asked for (flag or environment) or not, like IMAGE: a ceiling lowered by hand for a
-# small node must survive a reinstall instead of quietly going back to the default.
+# Container ceilings. A tunnel that leaks must not take the node down with it: on a 1 GB
+# VPS the OOM killer picks the largest process, and that is xray, not psiphon. Steady
+# state measured across three nodes is 8-22 MiB, so 512m is ~25x headroom and still a
+# ceiling. json-file logging is unbounded by default and psiphon is chatty on every dial,
+# hence the rotation caps. Asked for (flag or environment) or not, like IMAGE: a ceiling
+# lowered by hand for a small node must survive a reinstall.
 MEM_LIMIT_SET=0;    [ -n "${MEM_LIMIT:-}" ]    && MEM_LIMIT_SET=1
 PIDS_LIMIT_SET=0;   [ -n "${PIDS_LIMIT:-}" ]   && PIDS_LIMIT_SET=1
 LOG_MAX_SIZE_SET=0; [ -n "${LOG_MAX_SIZE:-}" ] && LOG_MAX_SIZE_SET=1
@@ -59,78 +60,202 @@ MEM_LIMIT="${MEM_LIMIT:-512m}"
 PIDS_LIMIT="${PIDS_LIMIT:-256}"
 LOG_MAX_SIZE="${LOG_MAX_SIZE:-10m}"
 LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
-# Resolved after preflight, because the default is an address that does not exist
-# until docker is running. Empty here means "not chosen yet"; a reinstall takes the
-# stored one before falling back to that default (restore_bind below).
-BIND="${BIND:-}"
-# Services the exit is for, checked by the watchdog through the tunnel; a refusal
-# (403/451) rotates. Unset means: keep the stored list, else this default. '' turns
-# the check off. The reasoning sits beside PROBE_URLS in the env file below.
-PROBE_URLS_DEFAULT="https://gemini.google.com/app"
-PROBE_URLS=""; PROBE_URLS_SET=0
-# The watchdog asks Gemini itself at every check (vps-psiphon-gemini-check): a refusal
-# (error 1060) arrives on a page that answers 200, which no status-code probe sees.
-GEMINI_CHECK=1; GEMINI_CHECK_SET=0
-# With --impersonate the Gemini check fetches its page with a browser's TLS handshake,
-# so a captcha Google shows browsers alone rotates the exit. Off unless asked for.
-IMPERSONATE=0; IMPERSONATE_SET=0
-# Psiphon's in-proxy (WebRTC through a volunteer's device) is kept out of the tunnel
-# protocols; --inproxy lets Psiphon choose again. The reasoning is in the launcher.
-EXCLUDE_INPROXY=1; EXCLUDE_INPROXY_SET=0
 
-SOCKS_PORT="${SOCKS_PORT:-1080}"
-HTTP_PORT="${HTTP_PORT:-8080}"
+INSTANCE=1
+# Chosen after preflight: the default address exists only once docker is running.
+BIND="${BIND:-}"
+
 EGRESS_REGION="${EGRESS_REGION:-}"
 REGION_POOL=""; REGION_POOL_SET=0
 DEVICE_REGION="${DEVICE_REGION:-}"
 WATCHDOG=1
 PUBLISH_HTTP=1
-# Countries the exit must never sit in. Checked before any allow-list and in every
-# mode, including auto, where nothing else looks at the country at all. Sanctioned
-# regions, where Google withholds service, plus CN, which blocks Google itself —
-# useless for the same reason. A false positive costs one rotation.
-DENY_REGIONS_DEFAULT="RU BY IR SY CU KP CN VE"
-DENY_REGIONS=""; DENY_REGIONS_SET=0
-# Countries the exit MAY be seen in — a different question from the ones we ask
-# Psiphon for, because GL is Google's verdict about the address, not the server's
-# location. Empty computes to everything requested plus US; "any" accepts every
-# verdict. The reasoning sits beside ACCEPT_REGIONS in the env file below.
-ACCEPT_REGIONS=""; ACCEPT_REGIONS_SET=0
-# Optional Telegram alerts from the watchdog (rotation, denied country). Both empty =
-# off. Kept across reinstalls unless given again; '' turns them off.
+# Optional Telegram alerts from the watchdog: every rotation with its reason, and a
+# rotation that did not bring the tunnel back. Both empty = off. Kept across reinstalls
+# unless given again; '' turns them off.
 TG_TOKEN=""; TG_TOKEN_SET=0; TG_CHAT=""; TG_CHAT_SET=0
 # Optional forum topic (message_thread_id) inside TG_CHAT; empty = the chat itself.
 TG_THREAD=""; TG_THREAD_SET=0
+TG_LANG=en; TG_LANG_SET=0
+TG_ALERTS=all; TG_ALERTS_SET=0
 # The token may come from the environment instead of --tg-token, so it stays out of
 # `ps` and the shell history: VPSPSI_TG_TOKEN=... bash psiphon_install.sh --tg-chat ...
 if [ -n "${VPSPSI_TG_TOKEN+x}" ]; then TG_TOKEN="$VPSPSI_TG_TOKEN"; TG_TOKEN_SET=1; fi
+# Services the exit is for, checked by the watchdog through the tunnel on every check; a
+# refusal (403/451) rotates at once. Unset means: keep the stored list, else this
+# default. '' turns the check off.
+PROBE_URLS_DEFAULT="https://gemini.google.com/app"
+PROBE_URLS=""; PROBE_URLS_SET=0
 # node_exporter textfile collector directory for the watchdog's metrics. Unset means:
 # keep the stored value, else use the collector's usual directory if it exists.
 METRICS_DIR=""; METRICS_DIR_SET=0
 METRICS_DIR_DEFAULT=/var/lib/node_exporter/textfile_collector
+# Where Google withholds service, plus CN, which blocks Google itself. Checked first
+# and in every mode; a false positive costs one rotation.
+DENY_REGIONS_DEFAULT="RU BY IR SY CU KP CN VE"
+DENY_REGIONS=""; DENY_REGIONS_SET=0
+BULK_TEST_MB=""; BULK_TEST_SET=0
+MIN_THROUGHPUT_KBPS=""; MIN_THROUGHPUT_SET=0
+TUNNEL_POOL=""; TUNNEL_POOL_SET=0
+IMPERSONATE_YOUTUBE=0; IMPERSONATE_YOUTUBE_SET=0
+IMPERSONATE_GEMINI=0; IMPERSONATE_GEMINI_SET=0
 
-CONF_DIR=/opt/vps-psiphon/config
-ENVF=/etc/default/vps-psiphon
 # Ports asked for explicitly are honoured or refused, never silently moved.
 SOCKS_PORT_SET=0
 HTTP_PORT_SET=0
 PUBLISH_HTTP_SET=0
 
+usage() {
+  cat <<U
+psiphon_install.sh $VERSION [options]
+  --region CC[,CC…]    egress country (ISO 3166-1 alpha-2). Empty = auto, the
+                       fastest server in any country. Several, comma-separated,
+                       form a POOL: every rotation advances to the next country,
+                       widening the server choice while keeping the exit inside a
+                       set you chose — unlike auto, which may land on another
+                       continent. Available at the time of writing: AT AU BE BR
+                       CA CH CZ DE DK ES FR GB ID IE IN IT JP NL NO PL RS SE SG US
+  --device-region CC   region the client reports. Cosmetic — the server decides
+                       by GeoIP. Default: autodetected from this host.
+  --instance N         which tunnel on this host, 1-99, default 1. Each instance is
+                       a separate tunnel with its own exit, watchdog and CLI; N > 1
+                       adds -N to every name (vps-psiphon-2, its units and files),
+                       and its ports default to 1080+N-1 and 8080+N-1.
+  --socks-port N       SOCKS5 port for xray, default 1080. Refused if taken —
+                       xray's outbound names this port, so it is never moved.
+  --http-port N        HTTP proxy port, default 8080. Nothing here consumes it,
+                       so a taken default moves to the next free port; a port
+                       you name explicitly is refused instead.
+  --no-http            do not run the HTTP proxy. Remembered across reinstalls
+  --http               run it after all — undoes a stored --no-http
+  --deny-regions 'CC…' countries the exit must never be in, space or comma
+                       separated. Default: RU BY IR SY CU KP CN VE. Checked in
+                       every mode, before anything else. Empty disables it.
+  --min-throughput N   minimum throughput floor in KB/s, default 800 (0 disables)
+  --tunnel-pool N      legacy: keep N tunnels open at once (1-32)
+                       about 35 GB a month through the tunnel. 0 judges the rate
+                       of the YouTube page instead, at no extra traffic — for a
+                       host with metered or scarce traffic. Remembered across
+                       reinstalls.
+  --tunnel-pool N      legacy: tunnels this instance keeps open at once, 1-32,
+                       default 1 (Psiphon's TunnelPoolSize). New connections spread
+                       over them, so one user may leave from several addresses at
+                       once. To split a heavy load, prefer --instance. Remembered
+                       across reinstalls.
+  --impersonate-youtube
+                       install curl-impersonate and let the watchdog open the page
+                       of a current YouTube video with a browser's TLS handshake.
+                       Google can send a browser on an exit to its captcha on
+                       www.google.com/sorry; a redirect there rotates at once.
+                       Remembered across reinstalls
+  --no-impersonate-youtube
+                       turn it off again
+  --impersonate-gemini install curl-impersonate and let the Gemini check send its
+                       page request and its message with a browser's TLS
+                       handshake. Google can flag an exit for browsers alone and
+                       send them to a captcha; a redirect of the page to it then
+                       rotates at once. For a node whose Gemini leaves through
+                       this tunnel while www.google.com does not — there that
+                       captcha cannot be solved. Remembered across reinstalls
+  --no-impersonate-gemini
+                       turn it off again. curl-impersonate is removed once
+                       neither is on
+  --bind ADDR          host address the SOCKS5 and HTTP proxies listen on. Default:
+                       the docker0 gateway (usually 172.17.0.1), which both the
+                       host and containers on the default bridge reach. It must be
+                       the first IPv4 address of its interface: Psiphon listens on
+                       an interface's first address. Any address is accepted, a
+                       public one included; its access control is then yours.
+  --bind-loopback      listen on 127.0.0.1 instead: narrower — containers on the
+                       default bridge cannot reach it. Neither default is
+                       reachable from outside.
+  --image REF          container image. Default: swarupsengupta2007/psiphon:latest,
+                       pinned to a digest — :latest re-resolves on every pull, so the
+                       code on the node could change with no local edit. A ref with a
+                       moving tag is accepted, with a warning; the tag is what
+                       `vps-psiphon update-image` then follows
+  --memory SIZE        container memory ceiling, default 512m. On a 1 GB node the OOM
+                       killer reaches for the largest process, and that is xray, not
+                       psiphon. Remembered across reinstalls
+  --pids-limit N       process ceiling inside the container, default 256. Remembered
+                       across reinstalls
+  --tg-token TOKEN     Telegram bot token. The watchdog then alerts on every rotation
+                       (reason, old -> new exit), and when a rotation did not bring the
+                       tunnel back. Prefer VPSPSI_TG_TOKEN in the environment: a token
+                       passed on a command line is visible in `ps`. Kept in
+                       /etc/default/vps-psiphon (mode 0600). Remembered across reinstalls
+  --tg-chat ID         chat id (or @channel) the alerts go to
+  --tg-thread ID       forum topic inside that chat (message_thread_id)
+  --tg-lang en|ru      language of the alert texts, default en. The watchdog log and the
+                       metrics stay in English either way. Remembered across reinstalls
+  --tg-alerts MODE     when to send Telegram alerts: all (default, every rotation) or
+                       failures (only when the new tunnel fails to come up or the Gemini
+                       check settles nothing). Remembered across reinstalls
+  --probe-urls 'URL…'  services the exit is for, space separated, fetched through the
+                       tunnel on every check: a 403 or 451 from any of them rotates at
+                       once. Default https://gemini.google.com/app, '' turns it off.
+                       Nothing else is judged — a timeout or a 5xx says nothing about
+                       the exit. Remembered across reinstalls
+  --metrics-dir DIR    write Prometheus metrics (node_exporter textfile collector) after
+                       every check. Default: the collector's usual directory, if it
+                       exists. '' turns it off. Remembered across reinstalls
+  --no-watchdog        skip the watchdog
+U
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region)
+      REGION_POOL="$(printf '%s' "${2:-}" | tr ',' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+      EGRESS_REGION="${REGION_POOL%% *}"
+      [ "$REGION_POOL" = "$EGRESS_REGION" ] && REGION_POOL=""
+      REGION_POOL_SET=1; shift 2 ;;
+    --device-region) DEVICE_REGION="${2:-}"; shift 2 ;;
+    --instance)      INSTANCE="${2:-}"; shift 2 ;;
+    --socks-port)    SOCKS_PORT="${2:?}"; SOCKS_PORT_SET=1; shift 2 ;;
+    --http-port)     HTTP_PORT="${2:?}";  HTTP_PORT_SET=1;  shift 2 ;;
+    --no-http)       PUBLISH_HTTP=0; PUBLISH_HTTP_SET=1; shift ;;
+    --http)          PUBLISH_HTTP=1; PUBLISH_HTTP_SET=1; shift ;;
+    --deny-regions)
+      DENY_REGIONS="$(printf '%s' "${2:-}" | tr ',' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+      DENY_REGIONS_SET=1; shift 2 ;;
+    --bulk-test-mb)
+      case "${2:-}" in ''|*[!0-9]*) echo "--bulk-test-mb takes a whole number of MB" >&2; exit 1 ;; esac
+      BULK_TEST_MB="$2"; BULK_TEST_SET=1; shift 2 ;;
+    --min-throughput)
+      case "${2:-}" in ''|*[!0-9]*) echo "--min-throughput takes a whole number of KB/s (0 disables)" >&2; exit 1 ;; esac
+      MIN_THROUGHPUT_KBPS="$2"; MIN_THROUGHPUT_SET=1; shift 2 ;;
+    --tunnel-pool)
+      case "${2:-}" in [1-9]|[12][0-9]|3[0-2]) ;; *) echo "--tunnel-pool takes a number from 1 to 32" >&2; exit 1 ;; esac
+      TUNNEL_POOL="$2"; TUNNEL_POOL_SET=1; shift 2 ;;
+    --impersonate-youtube)    IMPERSONATE_YOUTUBE=1; IMPERSONATE_YOUTUBE_SET=1; shift ;;
+    --no-impersonate-youtube) IMPERSONATE_YOUTUBE=0; IMPERSONATE_YOUTUBE_SET=1; shift ;;
+    --impersonate-gemini)     IMPERSONATE_GEMINI=1;  IMPERSONATE_GEMINI_SET=1;  shift ;;
+    --no-impersonate-gemini)  IMPERSONATE_GEMINI=0;  IMPERSONATE_GEMINI_SET=1;  shift ;;
+    --impersonate|--no-impersonate)
+      echo "$1 was split in 1.5: --impersonate-gemini does what --impersonate did," >&2
+      echo "--impersonate-youtube watches YouTube's captcha; --no-… turns each off" >&2
+      exit 1 ;;
+    --bind)          BIND="${2:?}";          shift 2 ;;
+    --bind-loopback) BIND=127.0.0.1;         shift   ;;
+    --image)         IMAGE="${2:?}"; IMAGE_SET=1; shift 2 ;;
+    --tg-token)      TG_TOKEN="${2:-}"; TG_TOKEN_SET=1; shift 2 ;;
+    --tg-chat)       TG_CHAT="${2:-}";  TG_CHAT_SET=1;  shift 2 ;;
+    --tg-thread)     TG_THREAD="${2:-}"; TG_THREAD_SET=1; shift 2 ;;
+    --tg-lang)       TG_LANG="${2:-}";   TG_LANG_SET=1;   shift 2 ;;
+    --tg-alerts)     TG_ALERTS="${2:-}"; TG_ALERTS_SET=1; shift 2 ;;
+    --probe-urls)    PROBE_URLS="${2:-}"; PROBE_URLS_SET=1; shift 2 ;;
+    --metrics-dir)   METRICS_DIR="${2:-}"; METRICS_DIR_SET=1; shift 2 ;;
+    --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
+    --pids-limit)    PIDS_LIMIT="${2:?}"; PIDS_LIMIT_SET=1; shift 2 ;;
+    --no-watchdog)   WATCHDOG=0;             shift   ;;
+    -h|--help)       usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
-
-# Country lists arrive comma- or space-separated and in any case, and leave as
-# upper-case codes separated by single spaces. Anything else is refused rather than
-# carried: GL is always upper case, so a stray "de" never matches and the watchdog
-# rotates forever, and every value here ends up in a file that root sources and
-# edits with sed.
-cc_list() {
-  local s
-  s="$(printf '%s' "$1" | tr ',' ' ' | tr -s ' ' | sed 's/^ //; s/ $//' \
-       | tr '[:lower:]' '[:upper:]')"
-  [ -z "$s" ] || printf '%s\n' "$s" | grep -qxE '[A-Z]{2}( [A-Z]{2})*' || return 1
-  printf '%s' "$s"
-}
 
 # Image references are kept as repo:tag@sha256:… — the digest is what runs, the tag is
 # what `update-image` follows, so a node installed from :v2 keeps getting v2 and never
@@ -147,205 +272,45 @@ img_canon()  {
   if [ -n "$d" ]; then printf '%s@%s' "$(img_repo "$1")" "$d"; else printf '%s' "$1"; fi
 }
 
-# The tunnel restarted on an empty config directory, which the launcher seeds again from
-# the env file. The client keeps the servers it knows in that directory, and a plain
-# restart kept bringing it back to the same server in the country: rotations through a
-# pool of four countries kept landing on the same four exits — in one journal, 13
-# rotations into one country over two days all came back to one server — and a pool with
-# no good exit among them never left it (measured by vps-psiphon 1.3, whose fix this is).
-# Every rotation (the watchdog's, `rotate`) and `region` start this way. A CONF_DIR of
-# fewer than two path components is refused: the env file is edited by hand, and this
-# empties the directory it names.
-fresh_start() {
-  local c="${CONF_DIR:-/opt/vps-psiphon/config}"
-  # Two or more plain components, no trailing slash, no "." or ".." among them: /opt/,
-  # //, /opt/.. and the like are refused rather than emptied.
-  if ! [[ "$c" =~ ^(/[A-Za-z0-9_][A-Za-z0-9._-]*){2,}$ ]] || [[ "$c" =~ /\.\.?(/|$) ]]; then
-    echo "CONF_DIR='$c' is not a directory this would empty — restarting without a fresh start" >&2
-    systemctl restart vps-psiphon.service; return 1
-  fi
-  systemctl stop vps-psiphon.service
-  rm -rf "${c:?}"/*; mkdir -p "$c"; chown -R 1000:1000 "$c"
-  systemctl start vps-psiphon.service
-}
+# ---------------------------------------------------------------- instance --
+# Every name derives from the prefix, so two instances share nothing but the image.
+# Numbers only: a word could collide with a suffix of the first instance's own files —
+# an instance "watchdog" would own vps-psiphon-watchdog.service.
+case "$INSTANCE" in
+  [1-9]|[1-9][0-9]) ;;
+  *) die "--instance takes a number from 1 to 99" ;;
+esac
+if [ "$INSTANCE" = 1 ]; then P=vps-psiphon; else P="vps-psiphon-$INSTANCE"; fi
+NAME="${NAME:-$P}"
+CONF_DIR="/opt/$P/config"
+ENVF="/etc/default/$P"
+# A second instance must not reach for the first one's ports; a port given with a flag
+# or kept from a previous install of this instance still wins.
+SOCKS_PORT="${SOCKS_PORT:-$((1079 + INSTANCE))}"
+HTTP_PORT="${HTTP_PORT:-$((8079 + INSTANCE))}"
+if [ "$INSTANCE" = 1 ]; then OUT_TAG=psiphon-out; else OUT_TAG="psiphon-out-$INSTANCE"; fi
+# The packet path: a tun device named after the instance, an address on it, and a rule
+# that sends whatever leaves from that address into it — xray binds its outbound there.
+# Nothing else is routed into the device: Psiphon's server takes the client's address
+# from the first packet of a session and sends every reply there, so one packet with
+# another source address arriving first (the client's own dials, once a default route
+# pointed into the device in a test) killed the path for the whole session.
+TUN_DEV="$P"
+TUN_ADDR="10.9.$INSTANCE.2"
+TUN_TABLE=$((5100 + INSTANCE))
+if [ "$INSTANCE" = 1 ]; then TUN_TAG=psiphon-tun; else TUN_TAG="psiphon-tun-$INSTANCE"; fi
 
-# The generated launcher, watchdog and CLI need these too. They get these exact definitions,
-# written in where @@SHARED_FUNCS@@ stands, rather than a hand-kept second copy that
-# could drift: the reinstall path and update-image must parse IMAGE the same way.
-# Through ENVIRON, not awk -v, which would expand the \n inside cc_list.
-SHARED_FUNCS="$(declare -f cc_list img_repo img_tag img_tagged img_digest img_canon fresh_start)"
-put_shared_funcs() {
-  local f="$1" t; t="$(mktemp "$f.XXXXXX")"
-  SHARED_FUNCS="$SHARED_FUNCS" awk '$0 == "@@SHARED_FUNCS@@" { print ENVIRON["SHARED_FUNCS"]; next } { print }' \
-    "$f" > "$t" && mv -f "$t" "$f"
-}
-
-usage() {
-  cat <<'U'
-psiphon_install.sh [options]
-  --region CC[,CC…]    egress country (ISO 3166-1 alpha-2). Empty = auto, the
-                       fastest server in any country. Give several, comma-
-                       separated, to form a POOL: every rotation advances to the
-                       next country in it. That widens the server choice when one
-                       country is congested, while keeping the exit inside a set
-                       you chose — unlike auto, which may land on another
-                       continent and cost you the latency. 'auto' = empty.
-                       Available at the time of writing: AT AU BE BR CA CH CZ
-                       DE DK ES FR GB ID IE IN IT JP LT NL NO PL RO RS SE SG US.
-                       Omitted on a reinstall, the stored region and pool are
-                       kept; --region '' switches back to auto.
-  --device-region CC   region the client reports. Cosmetic — the server decides
-                       by GeoIP. Default: autodetected from this host.
-  --socks-port N       SOCKS5 port for xray, default 1080. Refused if
-                       taken — xray's outbound names this port, so moving it
-                       behind your back would leave a tunnel nothing routes to.
-  --http-port N        HTTP proxy port, default 8080. Nothing here
-                       consumes it, so a taken default is moved to the next free
-                       port; a port you name explicitly is refused instead.
-  --no-http            do not publish the HTTP proxy at all. Remembered: a
-                       later reinstall keeps it unpublished
-  --http               publish it after all — undoes a stored --no-http, and
-                       restores the proxy when an earlier run found no free port
-  --deny-regions 'CC…' countries the exit must never be in, space or comma
-                       separated. Default: RU BY IR SY CU KP CN VE. Unlike the
-                       region and the pool, this is checked in EVERY mode — with
-                       no --region and no OK_REGIONS it is the only country check
-                       there is. An empty string disables it.
-  --accept 'CC…'       countries Google's verdict may report, space or comma
-                       separated. This is NOT the pool: the pool is what Psiphon
-                       is asked for, this is what is accepted once Google has had
-                       its say about the address it handed us. Default: everything
-                       requested plus US, because Google rewrites many Psiphon
-                       exits to US regardless of where they are, and that costs
-                       nothing. Pass 'any' to accept every country and leave
-                       --deny-regions as the only country check.
-  --bind ADDR          host IPv4 address to publish the SOCKS5 on. Default: the
-                       docker0 gateway (usually 172.17.0.1). Publishing there
-                       lets the kernel DNAT the traffic; publishing on loopback
-                       cannot, so every byte is copied through docker-proxy in
-                       userspace instead — 0.10 of a core sustained on a node
-                       carrying ~100 new connections/s, 0.27-0.36 at peak. On a
-                       1-core box that copy is the difference that matters.
-                       Any address is accepted, a public one included; that is
-                       your call, and the access control it then needs is yours.
-  --bind-loopback      publish on 127.0.0.1 instead. Narrower — only processes
-                       on the host reach it, whereas the gateway is also
-                       reachable by containers on the default bridge — at the
-                       price of that userspace copy. Neither address is
-                       reachable from the internet.
-                       With neither flag, a reinstall keeps the stored address:
-                       xray's outbound dials it, so it moves only when asked.
-  --image REF          container image, default swarupsengupta2007/psiphon pinned
-                       by digest
-  --memory SIZE        container memory ceiling (default 512m; a reinstall keeps
-                       the stored one)
-  --pids-limit N       container pid ceiling (default 256; kept the same way)
-  --no-watchdog        skip the watchdog
-  --probe-urls 'URL …' https:// pages the exit is for, checked by the watchdog
-                       through the tunnel; a 403 or 451 from any of them rotates.
-                       Default https://gemini.google.com/app; kept across
-                       reinstalls; '' turns the check off.
-  --no-gemini-check    do not ask Gemini itself at every check. On by default: a
-                       logged-out message is sent through the tunnel and Gemini's
-                       refusal (error 1060, on a page that answers 200) rotates the
-                       exit at once. About 1 MB per check. --gemini-check turns it
-                       back on; remembered across reinstalls.
-  --impersonate        install curl-impersonate and let the Gemini check fetch its
-                       page with a browser's TLS handshake. Google can flag an exit
-                       for browsers alone and send them to a captcha; a redirect
-                       to it then rotates at once. For a node whose Gemini leaves
-                       through this tunnel while www.google.com does not — there
-                       that captcha cannot be solved. Remembered across reinstalls
-  --no-impersonate     turn it off again and remove curl-impersonate
-  --inproxy            let Psiphon pick in-proxy tunnels (WebRTC through a
-                       volunteer's device) and apply its server-sent tactics. Off
-                       by default: under an exit's load such tunnels died within
-                       minutes or crawled. --no-inproxy restores the default.
-  --tg-token TOKEN     Telegram bot token for watchdog alerts (rotations, denied
-  --tg-chat ID         country). Both are needed; '' turns alerts off. Kept across
-                       reinstalls. Test with: vps-psiphon notify-test
-  --tg-thread ID       optional forum topic (message_thread_id) inside that chat;
-                       default: the chat itself. Kept across reinstalls.
-  --metrics-dir DIR    where the watchdog writes vps-psiphon.prom for the
-                       node_exporter textfile collector. Default: kept from the
-                       last install, else /var/lib/node_exporter/textfile_collector
-                       if it exists. '' turns metrics off.
-U
-}
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --region)
-      # One country as before; several form a pool the watchdog walks on rotation.
-      V="${2:-}"; case "$V" in [Aa][Uu][Tt][Oo]) V="" ;; esac
-      REGION_POOL="$(cc_list "$V")" || die "--region: '$V' is not a list of two-letter country codes"
-      EGRESS_REGION="${REGION_POOL%% *}"
-      [ "$REGION_POOL" = "$EGRESS_REGION" ] && REGION_POOL=""
-      REGION_POOL_SET=1; shift 2 ;;
-    --device-region) DEVICE_REGION="${2:-}"; shift 2 ;;
-    --socks-port)    SOCKS_PORT="${2:?}"; SOCKS_PORT_SET=1; shift 2 ;;
-    --http-port)     HTTP_PORT="${2:?}";  HTTP_PORT_SET=1;  shift 2 ;;
-    --no-http)       PUBLISH_HTTP=0; PUBLISH_HTTP_SET=1; shift ;;
-    --http)          PUBLISH_HTTP=1; PUBLISH_HTTP_SET=1; shift ;;
-    --deny-regions)
-      DENY_REGIONS="$(cc_list "${2:-}")" \
-        || die "--deny-regions: '${2:-}' is not a list of two-letter country codes"
-      DENY_REGIONS_SET=1; shift 2 ;;
-    --accept)
-      case "${2:-}" in
-        [Aa][Nn][Yy]) ACCEPT_REGIONS=any ;;
-        *) ACCEPT_REGIONS="$(cc_list "${2:-}")" \
-             || die "--accept: '${2:-}' is neither 'any' nor a list of two-letter country codes" ;;
-      esac
-      ACCEPT_REGIONS_SET=1; shift 2 ;;
-    --bind)          BIND="${2:?}";          shift 2 ;;
-
-    --bind-loopback) BIND=127.0.0.1;         shift   ;;
-    --image)         IMAGE="${2:?}"; IMAGE_SET=1; shift 2 ;;
-    --tg-token)      TG_TOKEN="${2:-}"; TG_TOKEN_SET=1; shift 2 ;;
-    --tg-chat)       TG_CHAT="${2:-}";  TG_CHAT_SET=1;  shift 2 ;;
-    --tg-thread)     TG_THREAD="${2:-}"; TG_THREAD_SET=1; shift 2 ;;
-    --metrics-dir)   METRICS_DIR="${2:-}"; METRICS_DIR_SET=1; shift 2 ;;
-    --memory)        MEM_LIMIT="${2:?}";  MEM_LIMIT_SET=1;  shift 2 ;;
-    --pids-limit)    PIDS_LIMIT="${2:?}"; PIDS_LIMIT_SET=1; shift 2 ;;
-    --no-watchdog)   WATCHDOG=0;             shift   ;;
-    --probe-urls)    PROBE_URLS="${2:-}"; PROBE_URLS_SET=1; shift 2 ;;
-    --gemini-check)    GEMINI_CHECK=1;    GEMINI_CHECK_SET=1;    shift ;;
-    --no-gemini-check) GEMINI_CHECK=0;    GEMINI_CHECK_SET=1;    shift ;;
-    --impersonate)     IMPERSONATE=1;     IMPERSONATE_SET=1;     shift ;;
-    --no-impersonate)  IMPERSONATE=0;     IMPERSONATE_SET=1;     shift ;;
-    --inproxy)         EXCLUDE_INPROXY=0; EXCLUDE_INPROXY_SET=1; shift ;;
-    --no-inproxy)      EXCLUDE_INPROXY=1; EXCLUDE_INPROXY_SET=1; shift ;;
-    -h|--help)       usage; exit 0 ;;
-    *) echo "unknown option: $1" >&2; usage; exit 1 ;;
-  esac
-done
+# Writes stdin to $1 with @P@ replaced by the prefix. The scripts below stay in quoted
+# heredocs — nothing in them expands at install time — and only the prefix is filled in.
+put() { sed "s/@P@/$P/g" > "$1"; }
 
 # ------------------------------------------------------------------- inputs --
-# Checked before anything is written: every one of these lands in the env file that
-# root sources, and several are spliced into sed expressions or docker arguments.
-# EGRESS_REGION and DEVICE_REGION may also come from the environment, so they are
-# normalised here rather than only in the option parser.
-EGRESS_REGION="$(cc_list "$EGRESS_REGION")" && [ "$EGRESS_REGION" = "${EGRESS_REGION%% *}" ] \
-  || die "EGRESS_REGION: expected one two-letter country code"
-DEVICE_REGION="$(cc_list "$DEVICE_REGION")" && [ "$DEVICE_REGION" = "${DEVICE_REGION%% *}" ] \
-  || die "--device-region: expected one two-letter country code"
-is_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
-is_port "$SOCKS_PORT" || die "--socks-port: '$SOCKS_PORT' is not a port number"
-is_port "$HTTP_PORT"  || die "--http-port: '$HTTP_PORT' is not a port number"
-# IPv4 only: the launcher publishes "$BIND:port:port" and the probes dial
-# "$BIND:port", neither of which is written to take an IPv6 literal.
-is_ipv4() {
-  printf '%s\n' "$1" | grep -qxE '([0-9]{1,3}\.){3}[0-9]{1,3}' \
-    && [ "$(printf '%s' "$1" | tr '.' '\n' | awk '$1 > 255' | wc -l)" = 0 ]
-}
-if [ -n "$BIND" ]; then
-  is_ipv4 "$BIND" || die "--bind: '$BIND' is not an IPv4 address"
-fi
-printf '%s\n' "$IMAGE"      | grep -qxE '[A-Za-z0-9._/:@-]+' || die "--image: '$IMAGE' is not an image reference"
-printf '%s\n' "$NAME"       | grep -qxE '[A-Za-z0-9][A-Za-z0-9_.-]*' || die "NAME: '$NAME' is not a container name"
-# These are checked again after the stored values are restored, since those are
-# sourced too and go straight into docker arguments.
+# Checked before anything is written: these land in the env file that root sources, and
+# are spliced into docker arguments.
+printf '%s\n' "$IMAGE" | grep -qxE '[A-Za-z0-9._/:@-]+' || die "--image: '$IMAGE' is not an image reference"
+printf '%s\n' "$NAME"  | grep -qxE '[A-Za-z0-9][A-Za-z0-9_.-]*' || die "NAME: '$NAME' is not a container name"
+# Checked again after the stored values are restored, since those are sourced too and go
+# straight into docker arguments.
 check_limits() {
   printf '%s\n' "$MEM_LIMIT"    | grep -qxE '[0-9]+[bkmgBKMG]?' || die "--memory: '$MEM_LIMIT' is not a size like 512m"
   printf '%s\n' "$PIDS_LIMIT"   | grep -qxE '[0-9]+'            || die "--pids-limit: '$PIDS_LIMIT' is not a number"
@@ -353,59 +318,77 @@ check_limits() {
   printf '%s\n' "$LOG_MAX_FILE" | grep -qxE '[0-9]+'            || die "LOG_MAX_FILE: '$LOG_MAX_FILE' is not a number"
 }
 check_limits
-check_extras() {
+# Alerts are only useful if both halves are there, and the token is written into a file
+# that root sources: a stray newline in it would be run as a command.
+check_alerts() {
   [ -z "$TG_TOKEN" ] || printf '%s\n' "$TG_TOKEN" | grep -qxE '[0-9]+:[A-Za-z0-9_-]+' \
     || die "--tg-token: not a bot token (digits:letters, as BotFather prints it)"
-  [ -z "$TG_CHAT" ] || printf '%s\n' "$TG_CHAT" | grep -qxE -e '-?[0-9]+|@[A-Za-z0-9_]+' \
+  [ -z "$TG_CHAT" ] || printf '%s\n' "$TG_CHAT" | grep -qxE -e '-?[0-9]+' -e '@[A-Za-z0-9_]+' \
     || die "--tg-chat: expected a numeric chat id or @channelname"
   [ -z "$TG_THREAD" ] || printf '%s\n' "$TG_THREAD" | grep -qxE '[0-9]+' \
     || die "--tg-thread: expected a numeric topic id"
-  [ -z "$METRICS_DIR" ] || printf '%s\n' "$METRICS_DIR" | grep -qxE '/[A-Za-z0-9._/-]*' \
-    || die "--metrics-dir: expected an absolute path"
-  # Normalised to single spaces, then each URL held to plain https:// characters: the
-  # list is written single-quoted into a file root sources, and the watchdog hands
-  # every entry to curl. Read into an array, not word-split, so a '?' in a URL is
-  # never taken for a glob.
+  [ -n "$TG_LANG" ] || TG_LANG=en   # an env file written before the switch has no TG_LANG
+  case "$TG_LANG" in en|ru) ;; *) die "--tg-lang: expected en or ru" ;; esac
+  [ -n "$TG_ALERTS" ] || TG_ALERTS=all
+  case "$TG_ALERTS" in all|failures) ;; *) die "--tg-alerts: expected all or failures" ;; esac
+  if [ -n "$TG_TOKEN" ] && [ -z "$TG_CHAT" ];  then die "--tg-token: give --tg-chat too"; fi
+  if [ -n "$TG_CHAT" ]  && [ -z "$TG_TOKEN" ]; then die "--tg-chat: give --tg-token too"; fi
+}
+check_alerts
+# Normalised to single spaces, then each URL held to plain https:// characters: the list
+# is written single-quoted into a file root sources, and the watchdog hands every entry to
+# curl. Backslashes are dropped rather than refused: an older installer wrote the list
+# unquoted as "a\ b\ c", and that form is still in the env files of nodes installed then.
+# A URL never contains one, so dropping them repairs such a file instead of stopping an
+# install over it.
+normalise_probes() {
+  PROBE_URLS="$(printf '%s' "$PROBE_URLS" | tr -d '\\' \
+                | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+}
+check_probes() {
   local -a urls; local u
-  PROBE_URLS="$(printf '%s' "$PROBE_URLS" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
   read -r -a urls <<< "$PROBE_URLS"
   for u in "${urls[@]}"; do
     printf '%s\n' "$u" | grep -qxE 'https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/?=&%+-]*)?' \
       || die "--probe-urls: '$u' is not a plain https:// URL (letters, digits and ._~/?=&%+- only)"
   done
 }
-check_extras
+normalise_probes
+check_probes
+[ -z "$METRICS_DIR" ] || printf '%s\n' "$METRICS_DIR" | grep -qxE '/[A-Za-z0-9._/-]*' \
+  || die "--metrics-dir: expected an absolute path"
+
+# A moving tag is a deliberate choice and is taken, but it is the one thing here that can
+# change the code under you; say so once.
+if img_tagged "$IMAGE" && [ -z "$(img_digest "$IMAGE")" ]; then
+  printf '\033[1;33m  !! image %s is not pinned by digest: a pull can change it\033[0m\n' "$IMAGE"
+fi
 
 # ---------------------------------------------------------------- preflight --
 [ "$(id -u)" = 0 ] || die "run as root"
 command -v docker >/dev/null || die "docker is not installed"
 docker info >/dev/null 2>&1 || die "docker daemon is not running"
 command -v curl >/dev/null || die "curl is not installed"
-# Without ss every port reads as free, and a collision surfaces only as a unit that
-# loops on a bind error after the install has claimed success.
-command -v ss >/dev/null || die "ss is not installed (package iproute2) — needed to check the ports"
-# The watchdog and the CLI's rotate/region/update-image serialise on one lock.
-command -v flock >/dev/null || die "flock is not installed (package util-linux)"
-# Taken before the old settings are read and held until this script exits. A watchdog
-# rotation running meanwhile would otherwise write its region step into the env file
-# and restart the unit under us — the old region comes back over the new one, and the
-# overlapping restart reads below as a tunnel that never started. The watchdog skips
-# while this is held, the CLI waits.
-exec 9>/run/vps-psiphon.lock
-flock -w 600 9 || die "a watchdog check or vps-psiphon command has held the lock for 10 minutes — try again"
+command -v ip >/dev/null || die "ip (iproute2) is not installed"
+[ -c /dev/net/tun ] || modprobe tun 2>/dev/null || true
+[ -c /dev/net/tun ] || die "/dev/net/tun is missing: the packet path needs a tun device"
+# The client runs unprivileged and binds its own dials to the public interface; an
+# unprivileged SO_BINDTODEVICE needs Linux 5.7.
+KV="$(uname -r)"; KMAJ="${KV%%.*}"; KMIN="${KV#*.}"; KMIN="${KMIN%%[!0-9]*}"
+if [ "${KMAJ:-0}" -lt 5 ] || { [ "${KMAJ:-0}" = 5 ] && [ "${KMIN:-0}" -lt 7 ]; }; then
+  die "kernel $KV: Linux 5.7 or newer is needed — the client, running unprivileged, binds its dials to the public interface"
+fi
+# The packet path's address must be free on this host, or the rule routes someone else's
+# traffic into the tunnel.
+TUN_CLASH="$(ip -o -4 addr show 2>/dev/null \
+             | awk -v a="10.9.$INSTANCE." -v d="$TUN_DEV" 'index($4, a) == 1 && $2 != d {print $2; exit}')"
+[ -z "$TUN_CLASH" ] || die "10.9.$INSTANCE.0/24 is already in use on $TUN_CLASH; the packet path of instance $INSTANCE needs $TUN_ADDR"
 
 # ------------------------------------------------------------- bind address --
-# Where the SOCKS5 is published decides whether the kernel can carry it. Docker
-# writes a DNAT rule per published port, but a loopback destination needs
-# net.ipv4.conf.all.route_localnet, which docker does not set — so that rule stays
-# at zero packets and docker-proxy copies every byte through userspace: 0.10 of a
-# core sustained on a live node, 0.00 once the same traffic goes to the gateway.
-# Both addresses are host-private; the gateway is additionally reachable from
-# containers on the default bridge.
-#
-# Both lookups end in `|| true` — under `set -e` a missing `ip` binary would make
-# the assignment itself the failing command and kill the install before it reaches
-# its fallback.
+# The container runs on the host's network, so the client itself listens on the host:
+# on the docker0 gateway by default, which the host and containers on the default bridge
+# both reach, or on 127.0.0.1. Nothing is published through docker. Both lookups end in
+# `|| true`: under `set -e` a failed one would kill the install before the fallback.
 docker_gateway() {
   local g=""
   g="$(ip -4 -o addr show docker0 2>/dev/null \
@@ -414,84 +397,30 @@ docker_gateway() {
                       -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)"
   printf '%s' "$g"
 }
-# A reinstall keeps the address the last run published on. xray's outbound in the
-# panel dials it, out of this script's reach, and the default below is a different
-# address: every node installed with --bind-loopback and re-run bare used to move to
-# the gateway, warn, and carry nothing until the outbound was edited by hand. --bind
-# or --bind-loopback still moves it, and the move is announced further down.
-restore_bind() {
-  [ -z "$BIND" ] && [ -r "$ENVF" ] || return 0
-  BIND="$(sed -n 's/^BIND=//p' "$ENVF" | head -1 | tr -d "'")"
-  [ -n "$BIND" ] || return 0
-  is_ipv4 "$BIND" || die "BIND '$BIND' in $ENVF is not an IPv4 address"
-  say "keeping the published address $BIND from the previous install"
-}
-restore_bind
-# The container ceilings likewise, unless given again: a node sized down by hand
-# (--memory 256m on a 1 GB box) went back to the 512m default on every bare re-run.
-# Called from the restore block further down; checked again after it (check_limits).
-restore_limits() {
-  local v
-  if [ "$MEM_LIMIT_SET" = 0 ]; then
-    v="$(sed -n 's/^MEM_LIMIT=//p' "$ENVF" | head -1 | tr -d "'")"
-    if [ -n "$v" ] && [ "$v" != "$MEM_LIMIT" ]; then
-      say "keeping memory ceiling $v from the previous install"
-    fi
-    [ -z "$v" ] || MEM_LIMIT="$v"
-  fi
-  if [ "$PIDS_LIMIT_SET" = 0 ]; then
-    v="$(sed -n 's/^PIDS_LIMIT=//p' "$ENVF" | head -1 | tr -d "'")"
-    [ -z "$v" ] || PIDS_LIMIT="$v"
-  fi
-  if [ "$LOG_MAX_SIZE_SET" = 0 ]; then
-    v="$(sed -n 's/^LOG_MAX_SIZE=//p' "$ENVF" | head -1 | tr -d "'")"
-    [ -z "$v" ] || LOG_MAX_SIZE="$v"
-  fi
-  if [ "$LOG_MAX_FILE_SET" = 0 ]; then
-    v="$(sed -n 's/^LOG_MAX_FILE=//p' "$ENVF" | head -1 | tr -d "'")"
-    [ -z "$v" ] || LOG_MAX_FILE="$v"
-  fi
-}
-# The on/off switches likewise. Only 0 or 1 is taken back: the file is sourced, and
-# anything else there was not written by this script. An install older than a switch
-# has no line for it and gets the default.
-restore_switches() {
-  local v
-  if [ "$GEMINI_CHECK_SET" = 0 ]; then
-    v="$(sed -n 's/^GEMINI_CHECK=//p' "$ENVF" | head -1 | tr -d "'")"
-    case "$v" in 0|1) GEMINI_CHECK="$v" ;; esac
-  fi
-  if [ "$IMPERSONATE_SET" = 0 ]; then
-    v="$(sed -n 's/^IMPERSONATE=//p' "$ENVF" | head -1 | tr -d "'")"
-    case "$v" in 0|1) IMPERSONATE="$v" ;; esac
-  fi
-  if [ "$EXCLUDE_INPROXY_SET" = 0 ]; then
-    v="$(sed -n 's/^EXCLUDE_INPROXY=//p' "$ENVF" | head -1 | tr -d "'")"
-    case "$v" in 0|1) EXCLUDE_INPROXY="$v" ;; esac
-  fi
-}
 if [ -z "$BIND" ]; then
   BIND="$(docker_gateway)"
-  # No docker0 — a custom bridge, or docker configured without one. Loopback
-  # still works, docker-proxy and all.
-  [ -n "$BIND" ] || BIND=127.0.0.1
+  [ -n "$BIND" ] || BIND=127.0.0.1   # no docker0: loopback still works
+fi
+# Psiphon takes an interface, not an address, and listens on its first IPv4 address; no
+# interface means 127.0.0.1. The launcher repeats this on every start.
+if [ "$BIND" != 127.0.0.1 ]; then
+  BIND_IF="$(ip -o -4 addr show 2>/dev/null | awk -v a="$BIND" '{split($4, x, "/"); if (x[1] == a) {print $2; exit}}' || true)"
+  [ -n "$BIND_IF" ] || die "no interface on this host has the address $BIND"
+  BIND_FIRST="$(ip -o -4 addr show dev "$BIND_IF" 2>/dev/null | awk '{split($4, x, "/"); print x[1]; exit}' || true)"
+  [ "$BIND_FIRST" = "$BIND" ] || die "$BIND is not the first IPv4 address of $BIND_IF ($BIND_FIRST is), and Psiphon listens on an interface's first address — choose --bind $BIND_FIRST or another interface"
 fi
 
 # --------------------------------------------------------- port arbitration --
-# Docker allocates host ports when the container starts, long after this script has
-# written its files, so an unchecked collision does not fail the install: the service
-# loops on a bind error, the wait loop below sits out two minutes in silence (`--rm`
-# deletes every crash, so `docker logs` has nothing), and the run still ends with
-# "here is your outbound" and exit 0. Both published ports are cleared up front.
+# The client binds its ports only when the container starts, so an unchecked collision
+# does not fail the install — the service loops on a bind error while the run ends with
+# exit 0. Both ports are cleared up front.
 #
 # Collision is the kernel's rule, not string equality: a listener on 0.0.0.0 blocks
-# every bind of that port, one on a specific address blocks only that address — so a
-# stranger on 0.0.0.0:8080 clashes with our 127.0.0.1:8080 while the two strings
-# differ.
+# every bind of that port, one on a specific address blocks only that address.
 #
 # Prints who holds $1 when a bind on $2 would collide; exit 0 = taken, 1 = free.
 port_conflict() {
-  local port="$1" bind="$2" line field addr label ct
+  local port="$1" bind="$2" line field addr label ct pid
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     addr=""
@@ -507,8 +436,13 @@ port_conflict() {
     label="$(printf '%s\n' "$line" \
              | sed -n 's/.*users:((\"\([^\"]*\)\",pid=\([0-9]\{1,\}\).*/\1 (pid \2)/p')"
     [ -n "$label" ] || label="an unidentified listener"
-    # Every published container port is held by docker-proxy, so that name alone
-    # tells the operator nothing. Ask docker which container is behind it.
+    # Since 1.4 the client listens itself, on the host's network: a process of our own
+    # container is ours.
+    pid="$(printf '%s\n' "$line" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+    if [ -n "$pid" ] && docker top "$NAME" -eo pid 2>/dev/null | tail -n +2 | tr -d ' ' | grep -qx "$pid"; then
+      label="container '$NAME'"
+    fi
+    # Before 1.4 docker-proxy held every published port, so ask docker which container it is.
     case "$label" in
       docker-proxy*)
         ct="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null \
@@ -534,13 +468,9 @@ free_port() {
   return 1
 }
 
-# Ports settled on an earlier run must survive a reinstall, or they drift one higher
-# every time: 8080 taken, move to 8081, next run finds 8081 held by our own container
-# and lands on 8082. For SOCKS_PORT the stake is larger than tidiness — it is the port
-# the panel's outbound dials, so resetting it to the default would aim the outbound at
-# nothing. Whether the HTTP proxy is published is restored the same way: --no-http is a
-# decision, and what is stored is the outcome, so a run that found no free port stays
-# unpublished until --http asks for it back. An explicit flag always wins.
+# Ports and the HTTP decision settled on an earlier run survive a reinstall — otherwise
+# the HTTP port drifts one higher every run, and a reset SOCKS port leaves the panel's
+# outbound dialing nothing. An explicit flag always wins.
 if [ -r "$ENVF" ]; then
   if [ "$SOCKS_PORT_SET" = 0 ]; then
     V="$(sed -n 's/^SOCKS_PORT=//p' "$ENVF" | head -1)"; [ -n "$V" ] && SOCKS_PORT="$V"
@@ -551,68 +481,87 @@ if [ -r "$ENVF" ]; then
   if [ "$PUBLISH_HTTP_SET" = 0 ]; then
     V="$(sed -n 's/^PUBLISH_HTTP=//p' "$ENVF" | head -1)"; [ -n "$V" ] && PUBLISH_HTTP="$V"
   fi
-  # The region too, or a reinstall with no --region quietly means auto: the country
-  # the operator pinned is dropped, and the change of region below wipes the cached
-  # config and server list with it. What is stored may be a later pool step than the
-  # one first asked for — that is where the tunnel is now, so it is kept. An explicit
-  # --region, '' included, wins; so does EGRESS_REGION from the environment.
+  # The region too, or a reinstall with no --region quietly means auto: the country the
+  # operator pinned is dropped, the tunnel comes up on the fastest server anywhere, and
+  # the change of region wipes the cached config and server list with it. What is stored
+  # may be a later pool step than the one first asked for — that is where the tunnel is
+  # now, so it is kept. An explicit --region, '' included, wins (REGION_POOL_SET), and so
+  # does EGRESS_REGION from the environment.
   if [ "$REGION_POOL_SET" = 0 ] && [ -z "$EGRESS_REGION" ]; then
-    V="$(sed -n 's/^EGRESS_REGION=//p' "$ENVF" | head -1)"
-    [ -n "$V" ] && EGRESS_REGION="$(cc_list "$V")" && [ "$EGRESS_REGION" = "${EGRESS_REGION%% *}" ] \
-      || EGRESS_REGION=""
+    V="$(sed -n 's/^EGRESS_REGION=//p' "$ENVF" | head -1 | tr -d "'")"
+    case "$V" in
+      [A-Za-z][A-Za-z]) EGRESS_REGION="$(printf '%s' "$V" | tr '[:lower:]' '[:upper:]')" ;;
+      *) EGRESS_REGION="" ;;
+    esac
   fi
-  # Values quoted in the file ('…') come back with the quotes stripped.
-  stored() { sed -n "s/^$1=//p" "$ENVF" | head -1 | tr -d "'"; }
+  if [ "$IMPERSONATE_YOUTUBE_SET" = 0 ]; then
+    V="$(sed -n 's/^IMPERSONATE_YOUTUBE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && IMPERSONATE_YOUTUBE="$V"
+  fi
+  if [ "$IMPERSONATE_GEMINI_SET" = 0 ]; then
+    V="$(sed -n 's/^IMPERSONATE_GEMINI=//p' "$ENVF" | head -1)"
+    # Before 1.5 one switch, IMPERSONATE, did what IMPERSONATE_GEMINI does now.
+    [ -n "$V" ] || V="$(sed -n 's/^IMPERSONATE=//p' "$ENVF" | head -1)"
+    [ -n "$V" ] && IMPERSONATE_GEMINI="$V"
+  fi
+  # The image likewise: a node moved on by update-image must not fall back to the digest
+  # shipped here on the next reinstall.
   if [ "$IMAGE_SET" = 0 ]; then
-    V="$(stored IMAGE)"
-    # Compared by what runs, not by spelling: an older install stored the same build
-    # as repo@digest without the tag.
-    if [ -n "$V" ] && [ "$(img_canon "$V")" != "$(img_canon "$IMAGE")" ]; then
-      say "keeping image $V from the previous install (this script's default: $IMAGE)"
-      say "    move it with 'vps-psiphon update-image', or re-run with --image"
-    fi
-    # Rewritten as repo:tag@digest, so an env from before the tag was recorded
-    # comes out in the documented form (a bare repo@digest follows :latest).
-    if [ -n "$V" ] && [ -n "$(img_digest "$V")" ]; then
-      IMAGE="$(img_repo "$V"):$(img_tag "$V")@$(img_digest "$V")"
-    elif [ -n "$V" ]; then
-      IMAGE="$V"
-    fi
-  elif [ -n "$(img_digest "$IMAGE")" ] && ! img_tagged "$IMAGE"; then
-    # --image repo@sha256:… pins a build without naming a tag: the tag this node
-    # followed so far carries on, exactly as `update-image repo@sha256:…` does.
-    V="$(stored IMAGE)"
-    if [ -n "$V" ] && [ "$(img_repo "$V")" = "$(img_repo "$IMAGE")" ]; then
-      IMAGE="$(img_repo "$IMAGE"):$(img_tag "$V")@$(img_digest "$IMAGE")"
-    fi
+    V="$(sed -n 's/^IMAGE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && IMAGE="$V"
   fi
-  [ "$TG_TOKEN_SET" = 1 ]    || TG_TOKEN="$(stored TG_TOKEN)"
-  [ "$TG_CHAT_SET" = 1 ]     || TG_CHAT="$(stored TG_CHAT)"
-  [ "$TG_THREAD_SET" = 1 ]   || TG_THREAD="$(stored TG_THREAD)"
-  # A line present but empty is a decision (metrics off) and survives; no line at all
-  # is an install older than the option, which gets the default below.
-  if [ "$METRICS_DIR_SET" = 0 ] && grep -q '^METRICS_DIR=' "$ENVF"; then
-    METRICS_DIR="$(stored METRICS_DIR)"; METRICS_DIR_SET=1
+  if [ "$MEM_LIMIT_SET" = 0 ]; then
+    V="$(sed -n 's/^MEM_LIMIT=//p' "$ENVF" | head -1)"; [ -n "$V" ] && MEM_LIMIT="$V"
   fi
-  # Same rule for the watchdog's targets: emptied on purpose stays off.
+  if [ "$PIDS_LIMIT_SET" = 0 ]; then
+    V="$(sed -n 's/^PIDS_LIMIT=//p' "$ENVF" | head -1)"; [ -n "$V" ] && PIDS_LIMIT="$V"
+  fi
+  if [ "$LOG_MAX_SIZE_SET" = 0 ]; then
+    V="$(sed -n 's/^LOG_MAX_SIZE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && LOG_MAX_SIZE="$V"
+  fi
+  if [ "$LOG_MAX_FILE_SET" = 0 ]; then
+    V="$(sed -n 's/^LOG_MAX_FILE=//p' "$ENVF" | head -1)"; [ -n "$V" ] && LOG_MAX_FILE="$V"
+  fi
+  if [ "$TG_TOKEN_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_TOKEN=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_TOKEN="$V"
+  fi
+  if [ "$TG_CHAT_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_CHAT=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_CHAT="$V"
+  fi
+  if [ "$TG_THREAD_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_THREAD=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_THREAD="$V"
+  fi
+  if [ "$TG_LANG_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_LANG=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_LANG="$V"
+  fi
+  if [ "$TG_ALERTS_SET" = 0 ]; then
+    V="$(sed -n 's/^TG_ALERTS=//p' "$ENVF" | head -1 | tr -d "'")"; [ -n "$V" ] && TG_ALERTS="$V"
+  fi
+  # A list stored by hand (an extra service that started refusing) must survive a
+  # reinstall; '' stored on purpose stays '' and is not replaced by the default.
   if [ "$PROBE_URLS_SET" = 0 ] && grep -q '^PROBE_URLS=' "$ENVF"; then
-    PROBE_URLS="$(stored PROBE_URLS)"; PROBE_URLS_SET=1
+    PROBE_URLS="$(sed -n 's/^PROBE_URLS=//p' "$ENVF" | head -1 | tr -d "'")"
+    PROBE_URLS_SET=1
   fi
-  restore_switches
-  restore_limits
-fi
-if [ "$METRICS_DIR_SET" = 0 ] && [ -d "$METRICS_DIR_DEFAULT" ]; then
-  METRICS_DIR="$METRICS_DIR_DEFAULT"
+  if [ "$METRICS_DIR_SET" = 0 ] && grep -q '^METRICS_DIR=' "$ENVF"; then
+    METRICS_DIR="$(sed -n 's/^METRICS_DIR=//p' "$ENVF" | head -1 | tr -d "'")"
+    METRICS_DIR_SET=1
+  fi
 fi
 [ "$PROBE_URLS_SET" = 1 ] || PROBE_URLS="$PROBE_URLS_DEFAULT"
-printf '%s\n' "$IMAGE" | grep -qxE '[A-Za-z0-9._/:@-]+' || die "IMAGE '$IMAGE' in $ENVF is not an image reference"
+# Off unless a collector is actually there: an empty directory of nowhere would only fail
+# the write at every check.
+if [ "$METRICS_DIR_SET" = 0 ] && [ -z "$METRICS_DIR" ] && [ -d "$METRICS_DIR_DEFAULT" ]; then
+  METRICS_DIR="$METRICS_DIR_DEFAULT"
+fi
+[ -z "$METRICS_DIR" ] || [ -d "$METRICS_DIR" ] || die "--metrics-dir: $METRICS_DIR is not a directory"
+# Restored values are sourced too: check them again before they reach docker or curl.
 check_limits
-check_extras
-is_port "$SOCKS_PORT" || die "SOCKS_PORT '$SOCKS_PORT' in $ENVF is not a port number"
-is_port "$HTTP_PORT"  || die "HTTP_PORT '$HTTP_PORT' in $ENVF is not a port number"
+check_alerts
+# The probe list in particular: an env file written by an older installer carries it
+# unquoted with backslash-escaped spaces, which curl would take for part of the URL.
+normalise_probes
+check_probes
 
-# Re-running over an existing install must work. The listener on our port is
-# docker-proxy, never a process called "$NAME", so ask docker who owns it.
+# On a reinstall our own container holds the port — that is not a conflict.
 SOCKS_HOLDER="$(port_conflict "$SOCKS_PORT" "$BIND" || true)"
 if [ -n "$SOCKS_HOLDER" ]; then
   if [ "$SOCKS_HOLDER" = "container '$NAME'" ]; then
@@ -627,8 +576,6 @@ if [ -n "$SOCKS_HOLDER" ]; then
   fi
 fi
 
-# Nothing here consumes the HTTP proxy, so a busy default is worth working around.
-# A port named explicitly is honoured or refused, never reinterpreted.
 if [ "$PUBLISH_HTTP" = 1 ]; then
   HTTP_HOLDER="$(port_conflict "$HTTP_PORT" "$BIND" || true)"
   if [ -n "$HTTP_HOLDER" ] && [ "$HTTP_HOLDER" != "container '$NAME'" ]; then
@@ -638,36 +585,38 @@ if [ "$PUBLISH_HTTP" = 1 ]; then
     fi
     ALT="$(free_port $((HTTP_PORT + 1)) "$BIND" || true)"
     if [ -n "$ALT" ]; then
-      say "HTTP proxy port $HTTP_PORT is taken by ${HTTP_HOLDER} — publishing it on $ALT instead"
+      say "HTTP proxy port $HTTP_PORT is taken by ${HTTP_HOLDER} — running it on $ALT instead"
       HTTP_PORT="$ALT"
     else
-      say "HTTP proxy port $HTTP_PORT is taken by ${HTTP_HOLDER} and no free port found — publishing SOCKS only"
+      say "HTTP proxy port $HTTP_PORT is taken by ${HTTP_HOLDER} and no free port found — running SOCKS only"
       PUBLISH_HTTP=0
     fi
   fi
 fi
 
-# Loopback exists separately in every namespace, so 127.0.0.1 in the outbound means
-# "this container" unless xray runs on host networking. The gateway is unambiguous —
-# the second reason it is the default.
+# 127.0.0.1 in the outbound means "this container" unless xray runs on host networking,
+# and the packet path needs host networking outright: xray binds its connections to the
+# tun device's address, which exists only in the host's namespace.
 XRAY_CT="$(docker ps --format '{{.Names}}' | grep -iE 'remnanode|xray' | head -1 || true)"
-if [ -n "$XRAY_CT" ] && [ "$BIND" = "127.0.0.1" ]; then
+if [ -n "$XRAY_CT" ]; then
   NETMODE="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$XRAY_CT" 2>/dev/null || echo '?')"
   if [ "$NETMODE" != "host" ]; then
     echo
     echo "  !! container '$XRAY_CT' runs with NetworkMode=$NETMODE, not host."
-    echo "     127.0.0.1:$SOCKS_PORT will NOT be reachable from xray."
-    echo "     Drop --bind-loopback: the default gateway address is reachable"
-    echo "     from both, and needs no change to that container."
+    echo "     The packet path ($TUN_ADDR) will NOT work from it: that address exists"
+    echo "     only on the host. The SOCKS5 on the gateway address still will."
+    if [ "$BIND" = "127.0.0.1" ]; then
+      echo "     127.0.0.1:$SOCKS_PORT will NOT be reachable from xray either."
+      echo "     Drop --bind-loopback: the default gateway address is reachable"
+      echo "     from both, and needs no change to that container."
+    fi
     echo
   fi
 fi
 
 if [ -z "$DEVICE_REGION" ]; then
-  # ifconfig.co answers datacenter IPs with a Cloudflare challenge, so try several and
-  # take the first plausible code. -4 is deliberate: unflagged, curl prefers the AAAA
-  # on a dual-stack host and would report the country of an address the traffic does
-  # not leave from.
+  # Several probes, because ifconfig.co challenges datacenter IPs. -4: unflagged, curl
+  # prefers AAAA and reports an address the traffic does not leave from.
   for probe in https://ipinfo.io/country \
                https://api.country.is \
                https://ifconfig.co/country-iso ; do
@@ -678,23 +627,23 @@ if [ -z "$DEVICE_REGION" ]; then
   [ -n "$DEVICE_REGION" ] || DEVICE_REGION="US"
 fi
 
-if [ "$PUBLISH_HTTP" = 1 ]; then HTTP_DESC="$BIND:$HTTP_PORT"; else HTTP_DESC="not published"; fi
-say "image=$IMAGE  egress=${EGRESS_REGION:-auto}  device=$DEVICE_REGION  socks=$BIND:$SOCKS_PORT  http=$HTTP_DESC"
+if [ "$PUBLISH_HTTP" = 1 ]; then HTTP_DESC="$BIND:$HTTP_PORT"; else HTTP_DESC="off"; fi
+say "vps-psiphon $VERSION  image=$IMAGE  egress=${EGRESS_REGION:-auto}  device=$DEVICE_REGION  socks=$BIND:$SOCKS_PORT  http=$HTTP_DESC  packet=$TUN_DEV $TUN_ADDR"
 
 # --------------------------------------------------------- curl-impersonate --
-# With --impersonate the Gemini check fetches its page with a browser's TLS handshake.
+# With --impersonate-gemini the Gemini check sends its page request and its message with a
+# browser's TLS handshake; with --impersonate-youtube the YouTube check opens its pages so.
 # The build is the latest release of lexiforest/curl-impersonate, checked against the
 # sha256 digest GitHub publishes for the asset. Both are read from github.com, not from
 # the API: the API's anonymous limit is 60 requests an hour per address, and an exit
-# shares its address with everything its users run. Fetched before anything is
-# written, so a failure leaves the host as it was. (Ported from vps-psiphon 1.2.)
-CI_DIR=/opt/vps-psiphon/curl-impersonate
+# shares its address with everything its users run, so others can spend it. Fetched
+# before anything is written, so a failure leaves the host as it was.
+CI_DIR="/opt/$P/curl-impersonate"
 CI_REPO=lexiforest/curl-impersonate
 # A known-good release, taken when the latest cannot be read, fetched, verified or run.
 # Its digests are written here, so neither a change to GitHub's release page nor a newer
 # release that is renamed or broken stops the install. Google's flag answers any
-# browser's handshake, so an older Chrome serves as well as the newest. Each digest was
-# checked against the asset GitHub serves.
+# browser's handshake, so an older Chrome serves as well as the newest.
 CI_PIN=v2.3.2
 ci_pin_sum() {
   case "$1" in
@@ -709,8 +658,7 @@ ci_pin_sum() {
 }
 
 # Downloads release $1's asset $2, checks it against sha256 $3 and puts it in place;
-# on failure prints why and returns 1, leaving the installed build untouched. Called
-# inside $(...), where set -e does not hold, so every step is checked by hand.
+# on failure prints why and returns 1, leaving the installed build untouched.
 ci_fetch() {
   local tag="$1" asset="$2" sum="$3" tmp
   tmp="$(mktemp -d)" || { echo "no temp dir"; return 1; }
@@ -721,45 +669,28 @@ ci_fetch() {
   if [ "$(sha256sum "$tmp/$asset" | cut -d' ' -f1)" != "$sum" ]; then
     rm -rf "$tmp"; echo "$asset does not match its sha256"; return 1
   fi
-  mkdir "$tmp/x" || { rm -rf "$tmp"; echo "no temp dir"; return 1; }
-  # Owned by root and writable by root alone. The release's files carry the builder's
-  # uid (1001 for v2.3.2), and tar run as root keeps it by default: whoever holds that
-  # uid on this host could then rewrite a curl_chromeN wrapper — a shell script — that
-  # the root watchdog runs every ten minutes. Only plain files and directories are
-  # taken, so no link in the archive can point an install outside this directory.
-  if ! tar --no-same-owner --no-same-permissions -xzf "$tmp/$asset" -C "$tmp/x" 2>/dev/null ||
-     [ -n "$(find "$tmp/x" ! -type f ! -type d -print -quit)" ] ||
-     ! chown -R 0:0 "$tmp/x" || ! chmod -R u+rwX,go+rX,go-w "$tmp/x"; then
-    rm -rf "$tmp"; echo "$asset could not be unpacked as plain root-owned files"; return 1
-  fi
-  # The Gemini check needs the binary and one curl_chromeN wrapper, the newest of which
-  # it runs. The binary is run once here, so a build for the wrong libc is refused now
-  # rather than discovered by the watchdog.
-  if ! "$tmp/x/curl-impersonate" --version >/dev/null 2>&1 ||
-     [ -z "$(find "$tmp/x" -maxdepth 1 -name 'curl_chrome[0-9]*' -print -quit)" ]; then
+  mkdir "$tmp/x"
+  # The checks need the binary and one curl_chromeN wrapper, the newest of which they run.
+  if ! tar -xzf "$tmp/$asset" -C "$tmp/x" || ! "$tmp/x/curl-impersonate" --version >/dev/null 2>&1; then
     rm -rf "$tmp"; echo "$asset holds no working curl-impersonate with a Chrome profile"; return 1
   fi
-  printf '%s\n' "$tag" > "$tmp/x/VERSION" || { rm -rf "$tmp"; echo "could not write VERSION"; return 1; }
-  # Staged next to the target (the copy out of /tmp is the step a full disk breaks), and
-  # the old build is moved aside, not deleted, until the new one stands in its place.
-  rm -rf "${CI_DIR:?}.new" "${CI_DIR:?}.old"
-  if ! mkdir -p "${CI_DIR%/*}" || ! mv "$tmp/x" "$CI_DIR.new"; then
-    rm -rf "$tmp" "${CI_DIR:?}.new"; echo "could not copy the build to ${CI_DIR%/*}"; return 1
+  acc=""
+  for f in "$tmp/x"/curl_chrome*; do [ -e "$f" ] && { acc="${f##*/}"; break; }; done
+  if [ -z "$acc" ]; then
+    rm -rf "$tmp"; echo "$asset holds no working curl-impersonate with a Chrome profile"; return 1
   fi
+  printf '%s\n' "$tag" > "$tmp/x/VERSION"
+  mkdir -p "${CI_DIR%/*}"
+  rm -rf "${CI_DIR:?}.new"
+  mv "$tmp/x" "$CI_DIR.new"
+  rm -rf "${CI_DIR:?}"
+  mv "$CI_DIR.new" "$CI_DIR"
   rm -rf "$tmp"
-  if [ -e "$CI_DIR" ] && ! mv "$CI_DIR" "$CI_DIR.old"; then
-    rm -rf "${CI_DIR:?}.new"; echo "could not move the installed build aside"; return 1
-  fi
-  if ! mv "$CI_DIR.new" "$CI_DIR"; then
-    [ -e "$CI_DIR.old" ] && mv "$CI_DIR.old" "$CI_DIR"
-    rm -rf "${CI_DIR:?}.new"; echo "could not put the new build in place"; return 1
-  fi
-  rm -rf "${CI_DIR:?}.old"
   echo "$tag ($asset, sha256 ${sum:0:12}…)"
 }
 
 impersonate_install() {
-  local arch libc tag="" sum="" why pin out have
+  local arch libc tag="" sum="" why pin out
   case "$(uname -m)" in
     x86_64|amd64)  arch=x86_64 ;;
     aarch64|arm64) arch=aarch64 ;;
@@ -775,25 +706,15 @@ impersonate_install() {
   esac
   [ "$arch" = arm ] && libc=linux-gnueabihf
 
-  # The latest release redirects to its tag: read off the redirect a GET gets, which
-  # also works where a proxy refuses HEAD. The tag goes into URLs and a file name, so
-  # anything but a plain tag is ignored. The tag's asset list names each asset's digest
-  # in the label of its copy button — page markup, not an API contract: if GitHub
-  # changes it, no digest is found and the pinned release is taken.
-  tag="$(curl -s -o /dev/null --max-time 20 -w '%{redirect_url}' \
-         "https://github.com/$CI_REPO/releases/latest" 2>/dev/null \
-         | sed -n 's#^https://github.com/.*/releases/tag/##p' || true)"
-  printf '%s\n' "$tag" | grep -qxE '[A-Za-z0-9._-]{1,40}' || tag=""
+  # The latest release redirects to its tag; the tag's asset list names each asset's
+  # digest in the label of its copy button. Page markup, not an API contract: if GitHub
+  # changes it, the digest is not found and the pinned release is taken.
+  tag="$(curl -fsSI --max-time 20 "https://github.com/$CI_REPO/releases/latest" 2>/dev/null \
+         | tr -d '\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/##p' | head -1 || true)"
   if [ -n "$tag" ]; then
     sum="$(curl -fsS --max-time 20 "https://github.com/$CI_REPO/releases/expanded_assets/$tag" \
            2>/dev/null | grep -oE "sha256:[0-9a-f]{64}\" aria-label=\"Copy to clipboard digest for curl-impersonate-$tag.$arch-$libc.tar.gz\"" \
            | head -1 | cut -c8-71 || true)"
-  fi
-  # A build of that very release, checked when it was installed, is kept: a reinstall for
-  # another reason should not hang on a 30 MB download, nor fail on one.
-  have="$(cat "$CI_DIR/VERSION" 2>/dev/null || true)"
-  if [ -n "$tag" ] && [ "$have" = "$tag" ] && [ -x "$CI_DIR/curl-impersonate" ]; then
-    echo "$tag, already installed"; return 0
   fi
   if [ -n "$tag" ] && [ -n "$sum" ]; then
     why="$(ci_fetch "$tag" "curl-impersonate-$tag.$arch-$libc.tar.gz" "$sum")" && { echo "$why"; return 0; }
@@ -803,52 +724,65 @@ impersonate_install() {
 
   pin="$(ci_pin_sum "$arch-$libc")"
   [ -n "$pin" ] || { echo "$why; no pinned build for $arch-$libc either"; return 1; }
-  if [ "$have" = "$CI_PIN" ] && [ -x "$CI_DIR/curl-impersonate" ]; then
-    echo "$CI_PIN, already installed — the pinned release, as the latest failed: $why"; return 0
-  fi
   if out="$(ci_fetch "$CI_PIN" "curl-impersonate-$CI_PIN.$arch-$libc.tar.gz" "$pin")"; then
     echo "$out — the pinned release, as the latest failed: $why"; return 0
   fi
   echo "$why; the pinned $CI_PIN failed too: $out"; return 1
 }
-if [ "$IMPERSONATE" = 1 ]; then
-  [ "$GEMINI_CHECK" = 1 ] || say "!! --impersonate acts through the Gemini check, which is off (--no-gemini-check)"
-  say "fetching curl-impersonate"
-  if CI_MSG="$(impersonate_install)"; then
+reuse_impersonate() {
+  local peer n
+  [ ! -e "$CI_DIR" ] || return 1
+  for peer in /opt/vps-psiphon*/curl-impersonate; do
+    [ -d "$peer" ] && [ ! -L "$peer" ] || continue
+    [ "$peer" != "$CI_DIR" ] || continue
+    [ "$(stat -c '%u' "$peer" 2>/dev/null || echo -1)" = 0 ] || continue
+    [ -x "$peer/curl-impersonate" ] || continue
+    n=""
+    for f in "$peer"/curl_chrome*; do [ -x "$f" ] && { n="$f"; break; }; done
+    [ -n "$n" ] || continue
+    mkdir -p "/opt/$P"
+    if cp -al "$peer" "$CI_DIR" 2>/dev/null; then
+      echo "reused $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build) via hardlink from $peer"
+      return 0
+    fi
+    rm -rf "${CI_DIR:?}"
+  done
+  return 1
+}
+if [ "$IMPERSONATE_YOUTUBE" = 1 ] || [ "$IMPERSONATE_GEMINI" = 1 ]; then
+  if CI_MSG="$(reuse_impersonate)"; then
     say "curl-impersonate $CI_MSG"
-  elif [ -x "$CI_DIR/curl-impersonate" ]; then
-    say "!! curl-impersonate: $CI_MSG — keeping the installed $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build)"
-  elif [ "$IMPERSONATE_SET" = 1 ]; then
-    die "curl-impersonate: $CI_MSG.
-       --impersonate needs it, so nothing was installed. Re-run later, or run
-       without --impersonate."
   else
-    # Asked for on an earlier run, not on this one: a reinstall made for another reason
-    # is not blocked by a download. The check fetches its page by plain curl and says
-    # so in every line it logs, and the watchdog alerts once.
-    say "!! curl-impersonate: $CI_MSG — no build installed; the Gemini check falls back to plain curl until a re-run fetches one"
+    say "fetching curl-impersonate"
+    if CI_MSG="$(impersonate_install)"; then
+      say "curl-impersonate $CI_MSG"
+    elif [ -x "$CI_DIR/curl-impersonate" ]; then
+      say "!! curl-impersonate: $CI_MSG — keeping the installed $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build)"
+    else
+      die "curl-impersonate: $CI_MSG.
+       --impersonate-youtube and --impersonate-gemini need it, so nothing was
+       installed. Re-run later, or run without them."
+    fi
   fi
+elif [ -e "$CI_DIR" ]; then
+  rm -rf "${CI_DIR:?}"
+  say "curl-impersonate removed: neither --impersonate-youtube nor --impersonate-gemini is on"
 fi
 
 # ------------------------------------------------------------------ install --
 mkdir -p "$CONF_DIR"
-# A changed region is a new draw of servers, as `region` is: the restart at the end is
-# then a fresh start (fresh_start), which stops the client before emptying CONF_DIR —
-# never under a running one. The region itself the launcher writes at every start.
-OLD_REGION="__none__"; REGION_CHANGED=0
+# A changed region also drops the client's cached servers, as `vps-psiphon region` does.
+OLD_REGION="__none__"
 [ -r "$ENVF" ] && OLD_REGION="$(sed -n 's/^EGRESS_REGION=//p' "$ENVF")"
 if [ "$OLD_REGION" != "__none__" ] && [ "$OLD_REGION" != "$EGRESS_REGION" ]; then
-  say "egress region ${OLD_REGION:-auto} -> ${EGRESS_REGION:-auto}: the tunnel starts on a fresh server list"
-  REGION_CHANGED=1
+  say "egress region ${OLD_REGION:-auto} -> ${EGRESS_REGION:-auto}: clearing cached config"
+  rm -rf "${CONF_DIR:?}"/*
 fi
 chown -R 1000:1000 "$CONF_DIR"
 
-# Preserve operator-set values across a reinstall.
-OLD_OK_REGIONS=""; OLD_MIN_THROUGHPUT=""; OLD_REGION_POOL=""
-OLD_FAIL_WINDOW=""; OLD_GRACE=""; OLD_ACCEPT_REGIONS=""
-OLD_FAIL_THRESHOLD=""; OLD_COOLDOWN=""; OLD_COOLDOWN_MAX=""
-# Tracked as set-or-not, not by value: a deliberately emptied deny-list is a choice
-# the next reinstall must not undo.
+# Preserve operator-set values across a reinstall. The deny-list is tracked as
+# set-or-not, not by value: a deliberately emptied one must stay empty.
+OLD_MIN_THROUGHPUT=""; OLD_REGION_POOL=""; OLD_BULK_TEST=""; OLD_TUNNEL_POOL=""
 OLD_DENY_SET=0; OLD_DENY_REGIONS=""
 if [ -r "$ENVF" ] && grep -q '^DENY_REGIONS=' "$ENVF"; then
   OLD_DENY_SET=1
@@ -859,66 +793,54 @@ if [ "$DENY_REGIONS_SET" = 0 ]; then
   else DENY_REGIONS="$DENY_REGIONS_DEFAULT"; fi
 fi
 if [ -r "$ENVF" ]; then
-  OLD_OK_REGIONS="$(sed -n 's/^OK_REGIONS=//p' "$ENVF")"
   OLD_MIN_THROUGHPUT="$(sed -n 's/^MIN_THROUGHPUT_KBPS=//p' "$ENVF")"
-  OLD_FAIL_WINDOW="$(sed -n 's/^FAIL_WINDOW=//p' "$ENVF")"
-  OLD_FAIL_THRESHOLD="$(sed -n 's/^FAIL_THRESHOLD=//p' "$ENVF")"
-  OLD_COOLDOWN="$(sed -n 's/^ROTATE_COOLDOWN=//p' "$ENVF")"
-  OLD_COOLDOWN_MAX="$(sed -n 's/^ROTATE_COOLDOWN_MAX=//p' "$ENVF")"
-  OLD_GRACE="$(sed -n 's/^THROUGHPUT_GRACE_SEC=//p' "$ENVF")"
+  OLD_BULK_TEST="$(sed -n 's/^BULK_TEST_MB=//p' "$ENVF")"
+  # 8 was the default until it halved to 4; only a value set by hand is kept.
+  [ "$OLD_BULK_TEST" = 8 ] && OLD_BULK_TEST=""
+  OLD_TUNNEL_POOL="$(sed -n 's/^TUNNEL_POOL_SIZE=//p' "$ENVF")"
   OLD_REGION_POOL="$(sed -n 's/^REGION_POOL=//p' "$ENVF" | tr -d "'")"
-  # An explicit --region wins; otherwise an existing pool survives the reinstall.
   [ "$REGION_POOL_SET" = 1 ] || REGION_POOL="$OLD_REGION_POOL"
-  OLD_ACCEPT_REGIONS="$(sed -n 's/^ACCEPT_REGIONS=//p' "$ENVF" | tr -d "'")"
-  [ "$ACCEPT_REGIONS_SET" = 1 ] || ACCEPT_REGIONS="$OLD_ACCEPT_REGIONS"
 fi
+[ "$MIN_THROUGHPUT_SET" = 1 ] || MIN_THROUGHPUT_KBPS="${OLD_MIN_THROUGHPUT:-800}"
+[ "$BULK_TEST_SET" = 1 ] || BULK_TEST_MB="${OLD_BULK_TEST:-4}"
+[ "$TUNNEL_POOL_SET" = 1 ] || TUNNEL_POOL="${OLD_TUNNEL_POOL:-1}"
 
-# Checked here because the pool is only known once given or restored just above. A
-# country both requested and denied rotates forever — every rotation lands somewhere
-# the deny-list rejects on the next check.
+# A country both requested and denied rotates forever.
 for r in ${EGRESS_REGION:-} ${REGION_POOL:-}; do
   case " $DENY_REGIONS " in
     *" $r "*) say "!! '$r' is both requested and denied — every exit there will be rejected" ;;
   esac
 done
-# Deny is checked first, so an overlap is not ambiguous — just a line that never does
-# what its author meant.
-for r in ${ACCEPT_REGIONS:-}; do
-  case " $DENY_REGIONS " in
-    *" $r "*) say "!! '$r' is both accepted and denied — denied wins, it is checked first" ;;
-  esac
-done
 
-# A moved address leaves the outbound dialing one nobody listens on — a tunnel that
-# reads healthy in every check and carries nothing. The outbound lives in the panel,
-# out of this script's reach, so it warns here and again beside the new outbound.
+# A moved address leaves the panel's outbound dialing one nobody listens on — a tunnel
+# that reads healthy and carries nothing. Warned here and again beside the outbound.
 OLD_BIND=""
 [ -r "$ENVF" ] && OLD_BIND="$(sed -n 's/^BIND=//p' "$ENVF")"
 BIND_CHANGED=0
 if [ -n "$OLD_BIND" ] && [ "$OLD_BIND" != "$BIND" ]; then
   BIND_CHANGED=1
   echo
-  printf '\033[1;33m  !! published address changes: %s -> %s\033[0m\n' "$OLD_BIND" "$BIND"
+  printf '\033[1;33m  !! listening address changes: %s -> %s\033[0m\n' "$OLD_BIND" "$BIND"
   echo "     xray still dials $OLD_BIND, and will carry nothing until you change it."
   echo "     Update the outbound printed at the end of this run."
   echo "     To stay where you are instead: re-run with --bind $OLD_BIND"
   echo
 fi
 
-# Created 0600 before anything is written into it: it may carry a bot token, and
-# `cat >` onto a fresh file under the default umask leaves it world-readable until the
-# chmod below.
-[ -e "$ENVF" ] || install -m 600 /dev/null "$ENVF"
-chmod 600 "$ENVF"
+# Unquoted heredoc, for the values — so nothing below may contain a backtick or a
+# dollar sign that is not meant to expand.
 cat > "$ENVF" <<EOF
-# vps-psiphon — written by psiphon_install.sh
-# repo:tag@digest — the digest runs, the tag is what \`vps-psiphon update-image\` follows.
+# $P — written by psiphon_install.sh $VERSION
+#
+# NOTE: this file is sourced by the shell, so any value containing spaces MUST be
+# quoted. Unquoted, everything after the first space is run as a command.
 IMAGE=$IMAGE
-NAME=$NAME
+# Container ceilings, so a reboot applies what this run settled on.
 MEM_LIMIT=$MEM_LIMIT
 PIDS_LIMIT=$PIDS_LIMIT
 LOG_MAX_SIZE=$LOG_MAX_SIZE
 LOG_MAX_FILE=$LOG_MAX_FILE
+NAME=$NAME
 BIND=$BIND
 SOCKS_PORT=$SOCKS_PORT
 HTTP_PORT=$HTTP_PORT
@@ -926,368 +848,279 @@ PUBLISH_HTTP=$PUBLISH_HTTP
 EGRESS_REGION=$EGRESS_REGION
 DEVICE_REGION=$DEVICE_REGION
 CONF_DIR=$CONF_DIR
-# watchdog tuning. FAIL_THRESHOLD failures within the last FAIL_WINDOW checks rotate
-# the tunnel — a window, not a run of consecutive failures: a degraded tunnel
-# alternates around the floor instead of failing outright, and a counter that resets
-# on the first passing check never reaches the threshold. Seen on a live node — four
-# failures inside 70 minutes and no rotation.
-FAIL_THRESHOLD=${OLD_FAIL_THRESHOLD:-2}
-FAIL_WINDOW=${OLD_FAIL_WINDOW:-5}
-ROTATE_COOLDOWN=${OLD_COOLDOWN:-1800}
-# Rotations that do not help back off. After three rotations in a row with no passing
-# check between them, the cooldown doubles with each further one, up to this many
-# seconds, and an alert says so once. A fault that follows the host rather than the
-# exit — Google refusing the node's whole pool, a broken upstream, a check that has
-# gone stale — would otherwise drop every live connection twice an hour, forever. Set
-# it equal to ROTATE_COOLDOWN to turn the back-off off.
-ROTATE_COOLDOWN_MAX=${OLD_COOLDOWN_MAX:-7200}
-#
-# NOTE: this file is sourced by the shell, so any value containing spaces MUST be
-# quoted. Unquoted, everything after the first space is run as a command.
-#
-# Acceptable countries for Google's verdict in auto mode, when no region is pinned:
-#   OK_REGIONS='DE NL JP'
-# Ignored once EGRESS_REGION or REGION_POOL is set — the verdict is then judged
-# against ACCEPT_REGIONS below.
-OK_REGIONS=$OLD_OK_REGIONS
-# Countries the exit must NEVER be in, space separated. Checked before the allow-list
-# and in every mode: with no EGRESS_REGION and no OK_REGIONS this is the only country
-# check that runs at all. Those regions are where Google withholds service, the very
-# failure this tool exists to escape — a false positive costs one rotation, a miss
-# costs the service. Empty disables it.
-DENY_REGIONS='$DENY_REGIONS'
-# Minimum throughput, KB/s, read off the watchdog's own YouTube fetch — no extra
-# traffic. Below this on FAIL_THRESHOLD of the last FAIL_WINDOW checks the tunnel is
-# rotated: Psiphon picks its server per tunnel, so a bad pick otherwise persists while
-# liveness and country both read green. 0 disables the gate.
-#
-# One floor for every node, on purpose: a number fitted by hand per machine is one
-# nobody can reason about six months later. 800 came from replaying three nodes' own
-# logged history (medians 1765 / 1987 / 3079 KB/s) through the window rule above — at
-# 800 none of them would have rotated, at 1000 the slowest twice, at 1200 five times.
-# Raising it buys nothing: a real collapse (66-128 KB/s while a healthy tunnel on the
-# same box read 1500) trips the gate on the second check at 600 and at 1000 alike. The
-# old default of 100 never fired at all, a working tunnel reading in the thousands.
-#
-# Lower it for a node that genuinely cannot reach it — after replaying that node's own
-# throughput history from the watchdog log, not on one bad reading.
-MIN_THROUGHPUT_KBPS=${OLD_MIN_THROUGHPUT:-800}
-# Seconds after a container start during which the throughput gate is skipped. A
-# freshly dialled tunnel is still ramping while every client the restart cut loose
-# reconnects at once: the first check after a rotation read 73 KB/s on a tunnel that
-# settled at 1500 a few minutes later, and judging it rotates a healthy tunnel
-# away. It must be LONGER than the gap between checks or it protects nothing — the
-# timer fires every 10 minutes, and the 300 this shipped with never once applied
-# across three nodes. Liveness and country are still checked.
-THROUGHPUT_GRACE_SEC=${OLD_GRACE:-900}
-# Countries to rotate through, space separated. Empty = stay in EGRESS_REGION and only
-# change server within it. Each rotation advances one entry, so a retry draws on a
-# different country's servers instead of the same crowded set. Keep them near each
-# other, and note the pool also feeds what the watchdog accepts: everything listed here
-# you are accepting as a destination.
-REGION_POOL='$REGION_POOL'
-# Countries Google's verdict may report — deliberately NOT the same list as
-# REGION_POOL. The pool is what Psiphon is asked for; this is what is accepted once
-# Google has had its say about the address it handed us, and the two differ: Google
-# rewrites many Psiphon exits to US whatever country the server reports, so judging the
-# verdict against the request rotated healthy, fast exits away. Empty means the
-# computed default — everything requested, plus US. The word any accepts every verdict.
-# Sanctioned regions are rejected either way: deny is checked first.
-ACCEPT_REGIONS='$ACCEPT_REGIONS'
-# Services this exit is for, space separated, fetched through the tunnel on every check
-# — a GET cut off at 64 KB, so a check costs the head of a page, not the page. A
-# refusal (HTTP 403 or 451) from any of them is a failure like a wrong country and
-# counts towards the same window. Google refuses single Psiphon exits per service while
-# YouTube still reads them as healthy and in an accepted country: on 2026-10-19
-# gemini.google.com answered 403 through an AT exit for hours and no other check here
-# noticed. Nothing else is judged — not a timeout, a 5xx or a redirect: the target can
-# be down for reasons of its own, and a dead tunnel is caught above. Empty disables.
-PROBE_URLS='$PROBE_URLS'
-# 1: the watchdog asks Gemini itself at every check (vps-psiphon-gemini-check): the
-# page is fetched for its session fields, then one logged-out message is sent and held
-# open until Gemini answers, two minutes at most. Error 1060 is Gemini declining this
-# address on a page that answers 200 — no status-code probe sees it — and one refusal
-# rotates at once. An answer that settles nothing is never grounds for a rotation; if
-# every answer settles nothing for three hours, the check has likely gone stale against
-# a change on Google's side, and the watchdog alerts once. About 1 MB a check. 0: off.
-GEMINI_CHECK=$GEMINI_CHECK
-# 1: the Gemini check fetches its page with curl-impersonate, installed by --impersonate
-# in $CI_DIR, so the request carries a browser's TLS handshake. Google
-# can flag an exit for browsers alone: Gemini then sends them to a captcha on
-# www.google.com, and where that host does not leave through this tunnel the captcha
-# cannot be solved. A redirect to it rotates at once. 0: plain curl, which that flag
-# lets through. Set it with --impersonate or --no-impersonate, which also install or
-# remove the build.
-IMPERSONATE=$IMPERSONATE
-# 1: the launcher turns Psiphon's server-sent tactics off, which keeps in-proxy (WebRTC
-# through a volunteer's device) out of the tunnel protocols. 0: Psiphon and its tactics
-# choose, as by default. Set with --inproxy / --no-inproxy.
-EXCLUDE_INPROXY=$EXCLUDE_INPROXY
-# Telegram alerts from the watchdog: a rotation (with its reason and the new exit), a
-# denied country the first time it is seen, a rotation that did not bring the tunnel
-# back. Sent directly, not through the tunnel. Both empty = off.
-# Test with: vps-psiphon notify-test
+# The packet path: the tun device, its address — the one xray's outbound binds to — and
+# the routing table its rule points at. Derived from the instance number.
+TUN_DEV=$TUN_DEV
+TUN_ADDR=$TUN_ADDR
+TUN_TABLE=$TUN_TABLE
+TUN_TAG=$TUN_TAG
+OUT_TAG=$OUT_TAG
+# Optional Telegram alerts; empty = off, and both halves are required. The token is the
+# bot's, so this file is chmod 0600 below. The watchdog sends alerts directly, never
+# through the tunnel: an alert about a dead tunnel must not depend on it.
 TG_TOKEN='$TG_TOKEN'
 TG_CHAT='$TG_CHAT'
-# Forum topic inside that chat (message_thread_id). Empty = the chat itself.
 TG_THREAD='$TG_THREAD'
-# node_exporter textfile collector directory; the watchdog writes vps-psiphon.prom
-# there after every check. Empty = off.
+TG_LANG=$TG_LANG
+TG_ALERTS=$TG_ALERTS
+# Services the exit is for, fetched through the tunnel on every check. A 403 or 451 from
+# any of them rotates at once: Google refuses single Psiphon exits per service while the
+# other checks read green. '' turns it off. Space separated; quoted because it is sourced.
+PROBE_URLS='$PROBE_URLS'
+# Prometheus metrics, written after every check for node_exporter's textfile collector.
+# Empty = off. A scrape reads a renamed file, never half of one.
 METRICS_DIR='$METRICS_DIR'
+# FAIL_THRESHOLD slow checks in a row rotate a slow tunnel; a dead or stalled tunnel,
+# a country failure and a Gemini refusal rotate at once. In a row, not within a window:
+# at the floor a degraded tunnel fails every check, while a passing check between two
+# slow ones is mostly load swinging in the evening — and a good exit, once rotated away,
+# is hard to win back. There is no cooldown: the count starts at zero after a rotation,
+# so a slow tunnel always gets two checks. A cooldown could only delay a rotation, never
+# prevent one, and the exit it held was a known-bad one.
+FAIL_THRESHOLD=2
+# Gemini checks in a row that settle nothing (neither a reply nor a refusal) before one
+# alert says refusals are not being detected. 18 = three hours at the five-minute timer.
+# It does not rotate: an inconclusive check is never grounds for one.
+GEMINI_STALE_CHECKS=18
+# Countries to rotate through, space separated; empty keeps rotations inside
+# EGRESS_REGION. A retry then draws on another country's servers.
+REGION_POOL='$REGION_POOL'
+# Countries the exit must never be in, per Google's verdict. Checked first, in every
+# mode. Empty disables it.
+DENY_REGIONS='$DENY_REGIONS'
+# Minimum throughput, KB/s; 0 disables. It judges the download below, counted from its
+# first byte on, or at BULK_TEST_MB=0 the YouTube page. One floor for every node: on the
+# page, 800 came from replaying three nodes' logged history through the window rule —
+# none would have rotated at 800, the slowest twice at 1000 — while a real collapse
+# trips it on the second check at 600 and at 1000 alike. Lower it only for a node whose
+# own history shows it cannot reach it.
+MIN_THROUGHPUT_KBPS=$MIN_THROUGHPUT_KBPS
+# Size, MB, of the watchdog's throughput download — part of a large file on Google's own
+# download host. A busy tunnel queues: every first byte waits, seconds at times, while a
+# download that is already flowing still runs fast. A page smaller than one connection's
+# window arrives in a round trip or two and reads that wait as slowness; a download
+# larger than the window measures the rate itself. The wait is logged, not judged. 4 MB
+# is four windows: the flow outlives several turns of its window, so a round trip
+# stretched by a queue caps it as it would cap a video — and at the floor it still takes
+# about five seconds. About 35 GB a month at 4 MB every 5 minutes; 0 judges the YouTube
+# page instead, at no extra traffic — for a host whose traffic is metered or scarce.
+BULK_TEST_MB=$BULK_TEST_MB
+# Legacy. Tunnels the client keeps open at once (Psiphon's TunnelPoolSize), 1-32. New
+# connections spread over them: a busy node no longer queues behind one server, and a
+# tunnel that dies takes only its share. The price: one user leaves from several
+# addresses at once, and each check of the watchdog sees whichever tunnel takes its
+# connections. Separate instances split a heavy load better. 1 = Psiphon's own default,
+# one tunnel.
+TUNNEL_POOL_SIZE=$TUNNEL_POOL
+# 1: the watchdog opens the page of a current YouTube video with curl-impersonate,
+# installed in /opt/$P/curl-impersonate, so it carries a browser's TLS handshake, and
+# rotates at once if Google sends it to its captcha on www.google.com/sorry. 0: YouTube's
+# captcha is not watched. Set it with --impersonate-youtube or --no-impersonate-youtube.
+IMPERSONATE_YOUTUBE=$IMPERSONATE_YOUTUBE
+# 1: the Gemini check sends its page request and its message with curl-impersonate, so
+# both carry a browser's TLS handshake. Google can flag an exit for browsers alone:
+# Gemini then sends them to a captcha on www.google.com, and where that host does not
+# leave through this tunnel the captcha cannot be solved. A redirect of the page to it
+# rotates at once; of the anonymous message alone, it is only logged. 0: plain curl,
+# which that flag lets through. Set it with --impersonate-gemini or
+# --no-impersonate-gemini. curl-impersonate is installed while either of the two is on.
+IMPERSONATE_GEMINI=$IMPERSONATE_GEMINI
 EOF
 chmod 600 "$ENVF"
-# Removed only once the env file says IMPERSONATE=0: removed earlier, a run that fails
-# in between would leave a watchdog looking for a build that is gone.
-if [ "$IMPERSONATE" = 0 ] && [ -e "$CI_DIR" ]; then
-  rm -rf "${CI_DIR:?}" "${CI_DIR:?}.new" "${CI_DIR:?}.old"
-  say "curl-impersonate removed: --impersonate is off"
-fi
 
-case "$IMAGE" in
-  *@sha256:*) : ;;
-  *) printf '\033[1;33m  !! %s is a moving tag, not a digest. What runs here can change\n' "$IMAGE"
-     printf '     under you on any pull, silently. Pin it with --image name@sha256:…\033[0m\n' ;;
-esac
+# Before 1.4 a docker-proxy could outlive the container and hold a published port, and a
+# pre-start sweeper cleared it. Nothing is published now; the sweeper goes.
+rm -f "/usr/local/sbin/$P-prestart"
+
 say "pulling image"
-docker pull -q "$(img_canon "$IMAGE")" >/dev/null
-docker image inspect -f '{{index .RepoDigests 0}}' "$(img_canon "$IMAGE")" 2>/dev/null \
+docker pull -q "$IMAGE" >/dev/null
+docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE" 2>/dev/null \
   | sed 's/^/    deployed digest: /' || true
 
 # ---- launcher ---------------------------------------------------------------
-cat > /usr/local/sbin/vps-psiphon-run <<'RUN'
+put "/usr/local/sbin/$P-run" <<'RUN'
 #!/usr/bin/env bash
 # Foreground container launcher; systemd owns the lifecycle.
 set -euo pipefail
-. /etc/default/vps-psiphon
-@@SHARED_FUNCS@@
-log() { printf 'vps-psiphon-run: %s\n' "$*" >&2; }
-# Fails closed. An empty BIND would publish "-p :1080:1080", which docker reads as every
-# interface: an open SOCKS5 proxy. The installer never writes one, a hand edit can; so
-# nothing starts unless the address and ports are what the installer would write.
-if ! [[ "${BIND:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-  log "BIND='${BIND:-}' in /etc/default/vps-psiphon is not an IPv4 address — refusing to publish the proxy"
-  exit 1
-fi
-for p in "$SOCKS_PORT" "$HTTP_PORT"; do
-  [[ "$p" =~ ^[0-9]{1,5}$ ]] || { log "port '$p' in /etc/default/vps-psiphon is not a number — refusing to start"; exit 1; }
-done
+. /etc/default/@P@
 docker rm -f "$NAME" >/dev/null 2>&1 || true
-IMG="$(img_canon "$IMAGE")"
 
-cfg="${CONF_DIR}/psiphon.config"
-# Nothing in this part may stop the tunnel from starting: every step is checked, and a
-# step that fails (a full disk, a template in another shape) leaves the config as it was
-# and the start goes ahead. The launcher runs under set -e, and inside a function
-# called with || errexit is off, so each command carries its own || return 1.
-
-# The image writes psiphon.config only when it is absent, from its template plus the
-# ports and regions, and then never again. Seeded here from the same template, so the
-# first tunnel after an install, a rotation or `region` already carries the settings
-# below; the regions are written there, at every start. If the template cannot be read,
-# the image seeds the file as before and the settings apply from the next start.
-seed_config() {
-  rm -rf "$cfg.new" 2>/dev/null
-  docker run --rm --entrypoint cat "$IMG" /etc/psiphon/psiphon.config > "$cfg.new" 2>/dev/null || return 1
-  grep -q '"LocalSocksProxyPort"' "$cfg.new" || return 1
-  # A template cut short is not a config: its last line must close the object.
-  [ "$(grep -v '^[[:space:]]*$' "$cfg.new" | tail -1 | tr -d '[:space:]')" = "}" ] || return 1
-  sed -i -E \
-    -e "s/\"LocalHttpProxyPort\"[[:space:]]*:[[:space:]]*[0-9]+/\"LocalHttpProxyPort\": ${HTTP_PORT}/" \
-    -e "s/\"LocalSocksProxyPort\"[[:space:]]*:[[:space:]]*[0-9]+/\"LocalSocksProxyPort\": ${SOCKS_PORT}/" \
-    "$cfg.new" || return 1
-  if command -v jq >/dev/null 2>&1; then jq -e . "$cfg.new" >/dev/null 2>&1 || return 1; fi
-  chown 1000:1000 "$cfg.new" 2>/dev/null || true
-  mv "$cfg.new" "$cfg" || return 1
-}
-# A config that is not JSON at all stops Psiphon on every start, and the image never
-# rewrites a file that exists. Where jq can tell, such a file is moved aside (kept, for
-# whoever wants to see it) and seeded afresh; the server list lives in the datastore, not
-# here, so nothing is lost.
-if [ -f "$cfg" ] && command -v jq >/dev/null 2>&1 && ! jq -e . "$cfg" >/dev/null 2>&1; then
-  if mv -f "$cfg" "$cfg.broken" 2>/dev/null; then
-    log "psiphon.config was not valid JSON — moved to psiphon.config.broken, seeding a fresh one"
+# The packet path. The device is persistent and owned by the client's user, so the client
+# opens it unprivileged and it outlives a restart: a rotation changes the tunnel behind
+# it, not the address xray binds to. Only traffic leaving from that address is routed
+# into it — never a default route, see TUN_DEV in the installer. Idempotent: after a
+# reboot it is built again, on every other start it is already there.
+ip link show "$TUN_DEV" >/dev/null 2>&1 || ip tuntap add dev "$TUN_DEV" mode tun user 1000 group 1000
+ip addr replace "$TUN_ADDR/30" dev "$TUN_DEV"
+ip link set "$TUN_DEV" up
+ip rule show pref "$TUN_TABLE" | grep -q . || ip rule add from "$TUN_ADDR" lookup "$TUN_TABLE" pref "$TUN_TABLE"
+ip route replace default dev "$TUN_DEV" table "$TUN_TABLE"
+# The client's own dials leave through the public interface, bound to it.
+WAN="$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+[ -n "$WAN" ] || { echo "@P@-run: no default IPv4 route, so no public interface to bind the client's dials to" >&2; exit 1; }
+# Psiphon listens on an interface's first IPv4 address; no interface means 127.0.0.1.
+LISTEN=""
+if [ "$BIND" != 127.0.0.1 ]; then
+  LISTEN="$(ip -o -4 addr show 2>/dev/null | awk -v a="$BIND" '{split($4, x, "/"); if (x[1] == a) {print $2; exit}}')"
+  first="$(ip -o -4 addr show dev "${LISTEN:-none}" 2>/dev/null | awk '{split($4, x, "/"); print x[1]; exit}')"
+  if [ -z "$LISTEN" ] || [ "$first" != "$BIND" ]; then
+    echo "@P@-run: $BIND is not the first IPv4 address of any interface; refusing to start" >&2
+    exit 1
   fi
 fi
-if [ ! -f "$cfg" ]; then
-  seed_config || log "could not seed psiphon.config from the image — the image seeds it during this start"
-fi
-rm -rf "$cfg.new" 2>/dev/null || true
 
-# Psiphon's servers send every client tactics: settings for the client's network,
-# applied on top of this file. They put in-proxy first: the first dials of every tunnel
-# go through a volunteer's device over WebRTC, which is built for users whose networks
-# block Psiphon's servers. An exit carries a whole host's traffic, and through a
-# volunteer's link such a tunnel almost always died within minutes or crawled at a few
-# hundred KB/s, while a direct one carried megabytes a second for hours; each rotation
-# drew in-proxy again (measured by vps-psiphon, whose finding this is).
-#
-# "DisableTactics": true is the whole fix. Every INPROXY-WEBRTC protocol is disabled by
-# default in tunnel-core (DefaultDisabledTunnelProtocols), and with no protocol limit
-# the client never selects a default-disabled one; only tactics can enable them, and
-# with tactics off the client applies none, not even stored ones, and has no in-proxy
-# broker to dial. Upstream also writes a LimitTunnelProtocols list; it names exactly the
-# default-enabled set, so it adds nothing — and it is the one setting that can stop the
-# client from starting, which refuses a protocol name its build does not know. It is
-# not written here, and a list in the form this launcher (or upstream's) writes is
-# removed.
-#
-# The launcher owns lines in exactly the form it writes — one space of indent, one line,
-# a trailing comma — and touches no other line, so a value someone wrote by hand in
-# any other form is left alone.
-mode=psiphon-default
-[ "${EXCLUDE_INPROXY:-1}" = 1 ] && mode=no-inproxy
-# The regions come from the env file at every start, an empty one written as empty, which
-# Psiphon reads as any country. The image's template says "SG" and "IN" and the image
-# replaces them only with a value that is not empty, so "auto" used to exit through
-# Singapore — and a config seeded by an older version still says so until this rewrites
-# it. Only a value in the form the installer writes (two capital letters, or nothing) is
-# written; a hand edit in any other form leaves the file's value as it is, and says so.
-for v in EGRESS_REGION DEVICE_REGION; do
-  if ! [[ "${!v:-}" =~ ^([A-Z]{2})?$ ]]; then
-    # Written as any country rather than left to the template's SG and IN, which every
-    # fresh start would bring back.
-    log "$v='${!v}' in /etc/default/vps-psiphon is not a two-letter code — written as empty (any country)"
-    printf -v "$v" ''
-  fi
-done
-#
 # Psiphon's window per connection, in 32 KB blocks. Its default, 4 (128 KB), caps one
 # connection at about a window per round trip — ~20 Mbit/s over a 30 ms tunnel, however
 # idle the tunnel is. 32 (1 MB) measured 5-14x faster per connection with no added wait
-# for a small request behind eight downloads; 64 and 128 began to delay it (measured by
-# vps-psiphon, whose setting this is). An owned line, as DisableTactics is below.
+# for a small request behind eight downloads; 64 and 128 began to delay it.
 WINDOW=32
-edit_config() {
-  rm -rf "$cfg.edit" 2>/dev/null
-  cp "$cfg" "$cfg.edit" || return 1
-  sed -i -E \
-    -e "s/\"EgressRegion\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"EgressRegion\": \"${EGRESS_REGION:-}\"/" \
-    -e "s/\"DeviceRegion\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"DeviceRegion\": \"${DEVICE_REGION:-}\"/" \
-    -e '/^ "SSHChannelWindowSize": [0-9]+,$/d' \
-    "$cfg.edit" || return 1
-  sed -i "0,/{/s/{/{\n \"SSHChannelWindowSize\": $WINDOW,/" "$cfg.edit" || return 1
-  [ "$(grep -c "^ \"SSHChannelWindowSize\": $WINDOW,\$" "$cfg.edit")" = 1 ] || return 1
-  sed -i -E -e '/^ "DisableTactics": (true|false),$/d' \
-            -e '/^ "LimitTunnelProtocols": \[[^]]*\],$/d' "$cfg.edit" || return 1
-  if [ "$mode" = no-inproxy ]; then
-    sed -i '0,/{/s/{/{\n "DisableTactics": true,\n/' "$cfg.edit" || return 1
-    sed -i '/^$/d' "$cfg.edit" || return 1
-    [ "$(grep -c '^ "DisableTactics": true,$' "$cfg.edit")" = 1 ] || return 1
+cfg="${CONF_DIR}/psiphon.config"
+# Seeded from the image's own template when absent — after an install, a rotation or
+# `region`; everything this launcher owns is written below, on every start. The client
+# is started directly, not through the image's start script, so without a config there
+# is nothing to start.
+if [ ! -f "$cfg" ] &&
+   docker run --rm --entrypoint cat "$IMAGE" /etc/psiphon/psiphon.config > "$cfg.new" 2>/dev/null &&
+   [ -s "$cfg.new" ]; then
+  mv "$cfg.new" "$cfg"
+fi
+rm -f "$cfg.new"
+[ -f "$cfg" ] || { echo "@P@-run: could not read the config template from $IMAGE" >&2; exit 1; }
+# A numeric top-level key: replaced where present, inserted after the opening brace if not.
+setkey() {
+  if grep -q "\"$1\"" "$cfg"; then
+    sed -i -E "s/\"$1\"[[:space:]]*:[[:space:]]*[0-9]+/\"$1\": $2/" "$cfg"
+  else
+    sed -i "0,/{/s/{/{\n \"$1\": $2,/" "$cfg"
   fi
-  grep -q '"LocalSocksProxyPort"' "$cfg.edit" || return 1
-  if command -v jq >/dev/null 2>&1; then jq -e . "$cfg.edit" >/dev/null 2>&1 || return 1; fi
-  # Unchanged is left unwritten, so the file is not rewritten on every start.
-  if cmp -s "$cfg" "$cfg.edit"; then rm -f "$cfg.edit"; return 0; fi
-  chown --reference="$cfg" "$cfg.edit" 2>/dev/null || true
-  mv -f "$cfg.edit" "$cfg" || return 1
+}
+# A top-level key this launcher owns, kept on one line: its earlier line is dropped and
+# the current value inserted after the opening brace.
+setline() {
+  sed -i "/^ *\"$1\": .*,\$/d" "$cfg"
+  sed -i "0,/{/s/{/{\n \"$1\": $2,/" "$cfg"
 }
 if [ -f "$cfg" ]; then
-  if ! edit_config; then
-    rm -rf "$cfg.edit" 2>/dev/null || true
-    mode=unedited
-    log "could not edit psiphon.config (not in the shape this launcher edits, or a step failed) — started as it is, in-proxy NOT excluded"
-  elif [ "$mode" = no-inproxy ] && grep -qE '"DisableTactics"[[:space:]]*:[[:space:]]*false' "$cfg"; then
-    # Written by hand in another form, and left alone — but a later key wins in Go's
-    # JSON, so tactics are on and in-proxy is not kept out; reported, not overruled.
-    mode=overridden
-    log "psiphon.config sets \"DisableTactics\": false itself — tactics stay on, in-proxy NOT excluded"
-  fi
-elif [ "$mode" = no-inproxy ]; then
-  # The image seeds the file during this start; the setting applies from the next.
-  mode=pending
+  # The ports, on every start: a reinstall that moves one applies it without clearing the
+  # server list.
+  setkey LocalSocksProxyPort "$SOCKS_PORT"
+  setkey LocalHttpProxyPort "$HTTP_PORT"
+  setline DisableLocalHTTPProxy "$([ "${PUBLISH_HTTP:-1}" = 1 ] && echo false || echo true)"
+  # Where the proxies listen. The image's template says "any", and on the host's network
+  # that is an open proxy on every address the host has.
+  setline ListenInterface "\"$LISTEN\""
+  setkey SSHChannelWindowSize "$WINDOW"
+  # How many tunnels the client keeps at once; written every start, so a changed
+  # TUNNEL_POOL_SIZE applies from the next restart without clearing the server list.
+  setkey TunnelPoolSize "${TUNNEL_POOL_SIZE:-1}"
+  # The regions, from the env file on every start. The image's template carries "SG"
+  # and "IN", and the image replaces them only with a value that is not empty, so an
+  # empty EGRESS_REGION — auto — exited through Singapore. Psiphon reads an empty value
+  # as any country.
+  setline EgressRegion "\"${EGRESS_REGION:-}\""
+  setline DeviceRegion "\"${DEVICE_REGION:-}\""
+  # Psiphon's servers send every client tactics: settings for the client's network,
+  # applied on top of this file. They put in-proxy first: the first ten dials of every
+  # tunnel go through a volunteer's device over WebRTC, which is built for users whose
+  # networks block Psiphon's servers. An exit carries a whole host's traffic, and through
+  # a volunteer's link such a tunnel almost always died within minutes or crawled at a
+  # few hundred KB/s — a lottery on the volunteer's link, with few winning tickets — while
+  # a direct one carried megabytes a second for hours; each rotation drew in-proxy again. Tactics override this file, so the switch that holds is to turn them
+  # off. The protocol limit then stands: what Psiphon itself offered, minus in-proxy.
+  setline DisableTactics true
+  setline LimitTunnelProtocols '["SSH", "OSSH", "QUIC-OSSH", "TLS-OSSH", "SHADOWSOCKS-OSSH", "UNFRONTED-MEEK-OSSH", "UNFRONTED-MEEK-HTTPS-OSSH", "UNFRONTED-MEEK-SESSION-TICKET-OSSH", "FRONTED-MEEK-OSSH", "FRONTED-MEEK-HTTP-OSSH"]'
+  # Diagnostic notices are left at Psiphon's default, off. They are the only notices that
+  # name a tunnel's protocol, but on a busy exit they ran to some 25 MB a day, nearly all
+  # of it one line per failed user connection; the watchdog reads the protocol from the
+  # client's own store instead.
 fi
-# What this start did, for `vps-psiphon status` and the watchdog.
-printf '%s %s\n' "$(date +%s)" "$mode" > /var/lib/vps-psiphon-run.state 2>/dev/null || true
 
-# NOTE: the BIND prefix is load-bearing. Publishing without it exposes an OPEN SOCKS5
-# PROXY to the internet — psiphon binds 0.0.0.0 inside the container. Both addresses
-# this installer picks on its own are host-private; a --bind you typed yourself is
-# honoured as given, a public one included, and the access control it then needs is
-# yours to add.
-PUB=( -p "${BIND}:${SOCKS_PORT}:${SOCKS_PORT}" )
-# Default to publishing it, so env files written before this was an option keep
-# their old behaviour instead of silently losing the HTTP proxy.
-[ "${PUBLISH_HTTP:-1}" = 1 ] && PUB+=( -p "${BIND}:${HTTP_PORT}:${HTTP_PORT}" )
+# Load-bearing: one ListenInterface, ours. A second one left behind, or "any", would
+# open the proxies to the internet, so the client does not start unless the file says
+# exactly what this launcher wrote.
+if [ "$(grep -c '"ListenInterface"' "$cfg")" != 1 ] || ! grep -q "^ *\"ListenInterface\": \"$LISTEN\",\$" "$cfg"; then
+  echo "@P@-run: psiphon.config does not carry ListenInterface \"$LISTEN\" alone; refusing to start" >&2
+  exit 1
+fi
+chown -R 1000:1000 "$CONF_DIR"
+
+# On the host's network, unprivileged. The health check watches the SOCKS port, the one
+# xray dials; the image's own watches the HTTP port, which may be off.
+# Ceilings and log rotation: a tunnel that leaks must not take the node down with it,
+# and json-file logging is unbounded by default while psiphon is chatty on every dial.
 exec docker run --rm --name "$NAME" \
-  "${PUB[@]}" \
-  --memory="${MEM_LIMIT:-512m}" --pids-limit="${PIDS_LIMIT:-256}" \
-  --log-opt max-size="${LOG_MAX_SIZE:-10m}" --log-opt max-file="${LOG_MAX_FILE:-3}" \
-  -e PUID=1000 -e PGID=1000 \
-  -e SOCKS_PORT="$SOCKS_PORT" -e HTTP_PORT="$HTTP_PORT" \
-  -e DEVICE_REGION="$DEVICE_REGION" -e EGRESS_REGION="$EGRESS_REGION" \
+  --network host --device /dev/net/tun --user 1000:1000 \
+  --memory "${MEM_LIMIT:-512m}" --pids-limit "${PIDS_LIMIT:-256}" \
+  --log-opt "max-size=${LOG_MAX_SIZE:-10m}" --log-opt "max-file=${LOG_MAX_FILE:-3}" \
+  --health-cmd "netstat -ltn | grep -q ':${SOCKS_PORT} '" \
   -v "${CONF_DIR}:/config" \
-  "$IMG"
+  --entrypoint psiphon "$IMAGE" \
+  -config /config/psiphon.config -tunDevice "$TUN_DEV" -tunBindInterface "$WAN"
 RUN
-put_shared_funcs /usr/local/sbin/vps-psiphon-run
-chmod 755 /usr/local/sbin/vps-psiphon-run
+chmod 755 "/usr/local/sbin/$P-run"
 
 # ---- region pool ------------------------------------------------------------
-cat > /usr/local/sbin/vps-psiphon-advance-region <<'ADV'
+put "/usr/local/sbin/$P-advance-region" <<'ADV'
 #!/usr/bin/env bash
-# Advance EGRESS_REGION to the next country in REGION_POOL. Prints "old -> new" when it
-# changes anything, silent when there is no pool.
+# Advance EGRESS_REGION to the next country in REGION_POOL. Prints "old -> new" when
+# it changes anything, silent when there is no pool.
 #
-# Rotating within one country retries exactly the servers that are exhausted when it
-# is busy; walking a pool draws on another country instead, without handing the choice
-# to "auto", which may answer from another continent.
-#
-# Only the env file is edited. Both callers, the watchdog and `vps-psiphon rotate`, then
-# start the client on an empty config directory, and the launcher writes the region
-# from the env file into psiphon.config at every start.
+# Only the env file is edited: the launcher writes the region from it into
+# psiphon.config on every start.
 set -uo pipefail
-ENVF=/etc/default/vps-psiphon
+ENVF=/etc/default/@P@
 # shellcheck source=/dev/null
 [ -r "$ENVF" ] && . "$ENVF"
 [ -n "${REGION_POOL:-}" ] || exit 0
 
 cur="${EGRESS_REGION:-}"; first=""; nxt=""; take=0
 for r in $REGION_POOL; do
-  # The pool is edited by hand too; a value the installer would not write is skipped,
-  # not copied into EGRESS_REGION, where the launcher would refuse it at every start.
-  [[ "$r" =~ ^[A-Z]{2}$ ]] || continue
   [ -z "$first" ] && first="$r"
   if [ "$take" = 1 ]; then nxt="$r"; break; fi
   [ "$r" = "$cur" ] && take=1
 done
-# Not in the pool (hand-edited, or the pool changed under us) falls to the first
-# entry, which is also what makes the last entry wrap around.
+# Outside the pool falls to the first entry, which also makes the last one wrap around.
 [ -n "$nxt" ] || nxt="$first"
-[ -n "$nxt" ] || exit 0   # no usable country in the pool at all
 [ "$nxt" = "$cur" ] && exit 0
 
 sed -i "s/^EGRESS_REGION=.*/EGRESS_REGION=$nxt/" "$ENVF"
 printf '%s -> %s\n' "${cur:-auto}" "$nxt"
 ADV
-chmod 0755 /usr/local/sbin/vps-psiphon-advance-region
+chmod 0755 "/usr/local/sbin/$P-advance-region"
 
 # ---- gemini check -----------------------------------------------------------
-# Ported from vps-psiphon 1.2 (Chara-Freedom), whose measurements the comments cite.
-cat > /usr/local/sbin/vps-psiphon-gemini-check <<'GEM'
+put "/usr/local/sbin/$P-gemini-check" <<'GEM'
 #!/usr/bin/env bash
 # Asks Gemini itself whether it serves this exit, and prints one line:
-#   exit 0  ok            Gemini replied; the line names the place it puts us in, when
-#                         Gemini names one
+#   exit 0  ok            Gemini replied; the line names the place it puts us in
 #   exit 1  REFUSED       error 1060: Gemini declines this address
 #   exit 2  inconclusive  anything else — never grounds for a rotation
-#   exit 3  CAPTCHA       with IMPERSONATE=1 only: Google sends a browser on this exit to
-#                         its captcha on www.google.com/sorry
+#   exit 3  CAPTCHA       with IMPERSONATE_GEMINI=1 only: Google sends a browser opening
+#                         Gemini's page on this exit to its captcha on www.google.com/sorry
+#   exit 4  DENIED        the message went to the captcha, so Gemini's verdict is out of
+#                         sight, and Google Search places this exit in DENY_REGIONS
+#   exit 5  ERROR         IMPERSONATE_GEMINI=1, but curl-impersonate is missing — a broken
+#                         install, not a verdict; nothing is asked
 # Logged out: the page is fetched for its session fields and cookies, then one message
-# is sent and held open until Gemini answers (two minutes at most). The page answers
-# 200 even where Gemini refuses the address, which is why a status-code probe cannot
-# see a refusal and this asks.
+# is sent and its answer awaited (two minutes at most). Both go by the packet path: it
+# leaves from the same exit as the SOCKS5, so Gemini judges the same address, and there
+# a silent connection is not cut, while through the SOCKS5 Psiphon's servers close it
+# after 30 s without a byte, and Gemini can take a minute or more to answer.
 #
-# With IMPERSONATE=1 the page is fetched by curl-impersonate as the newest Chrome it
-# knows. Google can flag an exit for browsers alone: on one such exit every browser
-# handshake (Chrome, Firefox, Safari) was redirected to the captcha, with or without a
-# browser's headers, while plain curl got the page, with or without them — the
-# handshake decides. The message itself still goes by plain curl.
+# With IMPERSONATE_GEMINI=1 the page and the message both go by curl-impersonate as the
+# newest Chrome it knows. Google can flag an exit for browsers alone: on one such exit, measured
+# within a few minutes, every browser handshake (Chrome, Firefox, Safari) was redirected
+# to the captcha, with or without a browser's headers, while plain curl got the page,
+# with or without them — the handshake decides. A redirect of the page is a CAPTCHA; a
+# redirect of the message only is logged, see below.
 #
 #   --direct  probe from this host's own address instead of through the tunnel, to
 #             tell a burned exit apart from a refusal that follows the whole host.
 set -uo pipefail
-# shellcheck source=/dev/null
-[ -r /etc/default/vps-psiphon ] && . /etc/default/vps-psiphon
-P=(--socks5-hostname "${BIND:-127.0.0.1}:${SOCKS_PORT:-1080}")
+[ -r /etc/default/@P@ ] && . /etc/default/@P@
+# Bound to the packet path's address, which the routing rule sends into the tunnel. -4:
+# the path carries IPv4 only.
+P=(-4 --interface "${TUN_ADDR:-10.9.1.2}")
 [ "${1:-}" = --direct ] && P=(-4)
 UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
 d="$(mktemp -d)" || { echo "inconclusive (no temp dir)"; exit 2; }
@@ -1295,659 +1128,174 @@ trap 'rm -rf "$d"' EXIT
 C=(-s "${P[@]}" -A "$UA" -H 'Accept-Language: en-US,en;q=0.9' -b "$d/jar" -c "$d/jar")
 
 # The browser build sends its own coherent headers, so it gets no -A or -H of ours.
-G=(curl "${C[@]}"); imp=0; note=""
-if [ "${IMPERSONATE:-0}" = 1 ]; then
-  ci=/opt/vps-psiphon/curl-impersonate
-  n="$(find "$ci" -maxdepth 1 -name 'curl_chrome*' 2>/dev/null \
-       | sed -n 's#^.*/curl_chrome\([0-9][0-9]*\)$#\1#p' | sort -n | tail -1)"
-  if [ -n "$n" ] && [ -x "$ci/curl-impersonate" ]; then
-    G=("$ci/curl_chrome$n" -s "${P[@]}" -b "$d/jar" -c "$d/jar"); imp=1
-  else
-    note=" (impersonate is on, but no curl-impersonate build is installed: the page went by plain curl)"
+G=(curl "${C[@]}"); imp=0
+# The installer puts the build in place before it writes the flag, and stops if it
+# cannot. Without it a check would only look like one, so it is an error, not a fallback.
+if [ "${IMPERSONATE_GEMINI:-0}" = 1 ]; then
+  ci=/opt/@P@/curl-impersonate
+  n="$(ls "$ci" 2>/dev/null | sed -n 's/^curl_chrome\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1)"
+  if [ -z "$n" ] || [ ! -x "$ci/curl-impersonate" ]; then
+    echo "ERROR — impersonate-gemini is on, but no curl-impersonate build is in $ci: re-run the installer"; exit 5
   fi
+  G=("$ci/curl_chrome$n" -s "${P[@]}" -b "$d/jar" -c "$d/jar"); imp=1
 fi
 
 code="$("${G[@]}" --max-time 30 -o "$d/app" -D "$d/head" -w '%{http_code}' https://gemini.google.com/app 2>/dev/null || true)"
 if [ "$imp" = 1 ] && [ "$code" = 302 ] &&
-   grep -qiE '^location: *https://([a-z0-9-]+\.)*google\.[a-z]{2,3}(\.[a-z]{2})?/sorry/' "$d/head" 2>/dev/null; then
+   grep -qiE '^location: *https://[^/]*google\.[a-z.]+/sorry/' "$d/head" 2>/dev/null; then
   echo "CAPTCHA — Google sends a browser on this exit to /sorry, Gemini not asked"; exit 3
 fi
 bl="$(grep -oE '"cfb2h":"[^"]+"' "$d/app" 2>/dev/null | head -1 | cut -d'"' -f4)"
 sid="$(grep -oE '"FdrFJe":"[^"]+"' "$d/app" 2>/dev/null | head -1 | cut -d'"' -f4)"
 if [ -z "$bl" ] || [ -z "$sid" ]; then
-  echo "inconclusive (page answered ${code:-nothing}, without the session fields)$note"; exit 2
-fi
-# Both go into a URL: anything but the plain characters Google uses is a page this does
-# not understand, not something to pass on.
-if printf '%s\n%s\n' "$bl" "$sid" | grep -qvxE '[A-Za-z0-9._-]+'; then
-  echo "inconclusive (the session fields are not in the form this check knows)$note"; exit 2
+  echo "inconclusive (page answered ${code:-nothing}, without the session fields)"; exit 2
 fi
 
 U='https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate'
 H=(-H 'Content-Type: application/x-www-form-urlencoded;charset=utf-8'
    -H 'Origin: https://gemini.google.com' -H 'Referer: https://gemini.google.com/' -H 'X-Same-Domain: 1')
-Q="$U?bl=${bl}&f.sid=${sid}&hl=en&_reqid=$(( RANDOM * 10 + 100000 ))&rt=c"
-M='f.req=[null,"[[\"hi\"],null,null]"]'
 
-# Gemini can take a minute or more to answer, while Psiphon's servers close a connection
-# on which no byte has moved for 30 s. So a second request rides the same HTTP/2
-# connection and keeps it busy: its body trickles one byte every 2 s until the message's
-# transfer is over (its -w line goes to stderr, unbuffered, into $d/w). Google answers
-# that request 400 once its body ends, and the answer is discarded.
-#
-# That needs a curl with --parallel (7.66) and HTTP/2. Without them the message goes
-# alone: a refusal that arrives inside 30 s is still read, a slower answer is lost, and
-# the line says so — an older curl must cost precision, not the whole check.
-# Read into variables, not piped into grep -q: grep stops at the first match, curl then
-# dies of SIGPIPE, and under pipefail the match reads as a miss.
-ch="$( { curl --help all; curl --help; } 2>/dev/null )"; cv="$(curl -V 2>/dev/null)"
-if [[ "$ch" == *--parallel* ]] && [[ "$cv" == *HTTP2* ]]; then
-  i=0
-  # Once curl is done the pipe is closed: the next byte would fail with "write error:
-  # Broken pipe" on stderr, so a failed write ends the trickle, quietly.
-  while ! grep -q message-done "$d/w" 2>/dev/null && [ "$i" -lt 60 ]; do
-    sleep 2; printf x 2>/dev/null || break; i=$((i + 1))
-  done |
-    curl --parallel "${C[@]}" "${H[@]}" --max-time 130 -o "$d/out" -w '%{stderr}message-done' \
-      --data-urlencode "$M" "$Q" \
-      --next "${C[@]}" "${H[@]}" -X POST -T - --max-time 130 -o /dev/null \
-      -w '%{stderr}\nkeepalive-done %{http_code} %{time_total}\n' "$U?rt=c" \
-      >/dev/null 2>"$d/w"
-  # The keep-alive request is meant to end with the message. If it ended first — Google
-  # answered it before its body was over — the hold did not hold, and an answer that
-  # then never came says why.
-  if ! grep -q message-done "$d/w" 2>/dev/null || [ "$(grep -o 'keepalive-done\|message-done' "$d/w" | head -1)" = keepalive-done ]; then
-    ka="$(grep -o 'keepalive-done [0-9]* [0-9.]*' "$d/w" 2>/dev/null | head -1)"
-    [ -n "$ka" ] && note="$note (the keep-alive request ended before the answer: HTTP $(echo "$ka" | cut -d' ' -f2) after $(echo "$ka" | cut -d' ' -f3)s)"
-  fi
-else
-  curl "${C[@]}" "${H[@]}" --max-time 130 -o "$d/out" --data-urlencode "$M" "$Q" >/dev/null 2>&1
-  note="$note (curl here cannot hold the answer open: one slower than Psiphon's 30 s idle cut is lost)"
+# The message went to the captcha, so Gemini's own verdict — a reply or 1060 — is out of
+# sight. That is a blind spot: behind it can sit an exit Google places in a denied
+# country, where Gemini tells a user signed in "this country isn't supported" while
+# this check reads inconclusive. Google Search names the country it places the exit in,
+# in the lang attribute of its page ("en-IR"), so it is asked here, and only here.
+# Reported by zeroo011 (PR #6): on two exits whose message went to /sorry, Search read
+# en-IR and en-RU, and Gemini refused a signed-in user there; on exits where Search read
+# the expected country, Gemini served. A bare "en", as on US exits, names no country and
+# judges nothing.
+sorry_verdict() {
+  local sc
+  sc="$("${G[@]}" --max-time 25 'https://www.google.com/?hl=en' 2>/dev/null \
+        | grep -oE '<html[^>]* lang="[a-z]{2,3}-[A-Z]{2}"' | head -1 | grep -oE '[A-Z]{2}"$' | tr -d '"')"
+  case " ${DENY_REGIONS:-} " in
+    *" ${sc:-none} "*) echo "DENIED — $1, and Google Search places this exit in $sc"; exit 4 ;;
+  esac
+  echo "inconclusive ($1; Google Search: ${sc:-no country})"; exit 2
+}
+
+# Gemini can take a minute or more to answer. Through the packet path the connection may
+# stay silent that long; before 1.4 the check went through the SOCKS5 and had to keep it
+# busy with a second request trickling a byte every 2 s.
+mcode="$("${G[@]}" "${H[@]}" --max-time 120 -o "$d/out" -D "$d/mhead" -w '%{http_code}' \
+  --data-urlencode 'f.req=[null,"[[\"hi\"],null,null]"]' \
+  "$U?bl=${bl}&f.sid=${sid}&hl=en&_reqid=$(( RANDOM * 10 + 100000 ))&rt=c" 2>/dev/null || true)"
+# A browser's message sent to the captcha does not rotate by itself; only the Search
+# country in sorry_verdict above can decide it. --impersonate-gemini exists
+# for the captcha on the page: there Gemini sends a browser to /sorry before anything
+# else, and in a split route, where www.google.com leaves from another address, that
+# captcha cannot be solved — it locked users out of Gemini. The
+# message is another matter. This check sends it anonymously, without an account, and
+# on an exit where the anonymous message went to /sorry for hours on end, Gemini kept
+# serving its users. So the message goes by the same browser handshake as
+# the page, which is only consistent, but its /sorry decides nothing until it is shown to
+# reach users. Pointed out by zeroo011 (PR #6): the message used to go by plain curl.
+if [ "$imp" = 1 ] && [ "$mcode" = 302 ] &&
+   grep -qiE '^location: *https://[^/]*google\.[a-z.]+/sorry/' "$d/mhead" 2>/dev/null; then
+  sorry_verdict "the page passed; a browser's anonymous message was sent to /sorry"
 fi
 
-# 1060 decides first: a held answer can open with a frame that is not a reply. Served
+# 1060 decides first: a long answer can open with a frame that is not a reply. Served
 # means a reply that names the place; 1096 trails every logged-out reply and says
 # nothing. The code opens the error's array: once a bare [1060], now [1060,null,"…"].
 errs="$(grep -oE 'BardErrorInfo",\[[0-9]+' "$d/out" 2>/dev/null | grep -oE '[0-9]+' | sort -u | tr '\n' ' ')"
 case " $errs " in
-  *" 1060 "*) echo "REFUSED — Gemini declines this exit (error 1060, no reply)$note"; exit 1 ;;
+  *" 1060 "*) echo "REFUSED — Gemini declines this exit (error 1060, no reply)"; exit 1 ;;
 esac
 where="$(grep -oE '\\"[^"\\]+\\",\\"SWML_DESCRIPTION' "$d/out" 2>/dev/null | head -1 | cut -d'"' -f2 | tr -d '\\')"
-[ -n "$where" ] && { echo "ok — Gemini replies, and places this exit in $where$note"; exit 0; }
+[ -n "$where" ] && { echo "ok — Gemini replies, and places this exit in $where"; exit 0; }
 # A reply is a response candidate ("rc_…") carrying text. Upstream asks for a place as
 # well, but Gemini does not name one everywhere: measured from a US datacenter on
 # 2026-11-05, it answered "Hello! How can I help you today?" with no place, run after
-# run — a served exit that a place rule calls inconclusive for good. A frame that is
-# not a reply (the conversation's ids, its title) still settles nothing. The reply's
-# head goes into the line, so an answer that is itself an error reads as one.
-said="$(grep -oE 'rc_[0-9a-f]+\\",\[\\"[^"\\]{1,60}' "$d/out" 2>/dev/null | tail -1 | sed 's/.*\[\\"//')"
+# run — a served exit that a place rule calls inconclusive for good. A frame that is not
+# a reply (the conversation's ids, its title) still settles nothing. The reply's head
+# goes into the line, so an answer that is itself an error reads as one.
+said="$(grep -oE 'rc_[0-9a-f]+\\",\\[\\"[^"\\]{1,60}' "$d/out" 2>/dev/null | tail -1 | sed 's/.*\[\\"//')"
 # A reply that reads like a refusal in words is not counted as served: Gemini's refusal
 # is error 1060, and a worded one is a form this check does not know, so it settles
 # nothing — and leaves the stale-check alert armed — rather than passing as ok.
 case "$(printf '%s' "$said" | tr '[:upper:]' '[:lower:]')" in
   *"not available"*|*"available in your"*|*unavailable*|*"your region"*|*"your country"*)
-    echo "inconclusive (a reply that reads like a refusal: \"$said…\")$note"; exit 2 ;;
+    echo "inconclusive (a reply that reads like a refusal: \"$said…\")"; exit 2 ;;
 esac
-[ -n "$said" ] && { echo "ok — Gemini replies (\"$said…\"), naming no place$note"; exit 0; }
+[ -n "$said" ] && { echo "ok — Gemini replies (\"$said…\"), naming no place"; exit 0; }
 if grep -q '"wrb.fr",null,"\[' "$d/out" 2>/dev/null; then
-  echo "inconclusive (an answer without a reply${errs:+, error ${errs% }})$note"; exit 2
+  echo "inconclusive (an answer without a reply${errs:+, error ${errs% }})"; exit 2
 fi
-# A message Google sends to its captcha gets a 302 page in place of an answer. Told apart
-# from silence in the log, but never a rotation: the message goes by plain curl, and a
-# captcha for curl's handshake says nothing about what a browser gets on this exit —
-# rotating on the browser's captcha is IMPERSONATE's job, above. (vps-psiphon 1.3.)
-if grep -qiE 'https://([a-z0-9-]+\.)*google\.[a-z]{2,3}(\.[a-z]{2})?/sorry/' "$d/out" 2>/dev/null; then
-  echo "inconclusive (the message was sent to /sorry${errs:+, error ${errs% }})$note"; exit 2
+# A message Google sends to its captcha gets a 302 page in place of an answer. Without
+# IMPERSONATE_GEMINI it went by plain curl, and a captcha for curl's handshake says nothing about
+# what a browser gets on this exit: told apart from silence in the journal, and decided
+# only by the Search country in sorry_verdict above.
+if grep -qiE 'https://[^/"]*google\.[a-z.]+/sorry/' "$d/out" 2>/dev/null; then
+  sorry_verdict "StreamGenerate sent to /sorry"
 fi
-echo "inconclusive (no reply${errs:+, error ${errs% }})$note"; exit 2
+echo "inconclusive (no reply${errs:+, error ${errs% }})"; exit 2
 GEM
-chmod 755 /usr/local/sbin/vps-psiphon-gemini-check
+chmod 755 "/usr/local/sbin/$P-gemini-check"
+
+# ---- youtube check ----------------------------------------------------------
+put "/usr/local/sbin/$P-youtube-check" <<'YTC'
+#!/usr/bin/env bash
+# Asks YouTube whether a browser on this exit is sent to Google's captcha, and prints one
+# line:
+#   exit 0  ok            a browser gets the page of a current video
+#   exit 2  inconclusive  anything else — never grounds for a rotation
+#   exit 3  CAPTCHA       a browser opening a current video on this exit is sent to the
+#                         captcha on www.google.com/sorry
+#   exit 5  ERROR         curl-impersonate is missing — a broken install, not a verdict;
+#                         nothing is asked
+# The watchdog runs it with IMPERSONATE_YOUTUBE=1 only. Both requests go by curl-impersonate
+# as the newest Chrome it knows, through the SOCKS5, like the watchdog's YouTube page.
+#
+# The video is the newest one on YouTube's own channel, read from the channel's feed at
+# every run (about 17 KB). On one exit, asked five times over seven minutes, the page of
+# a current video went to the captcha every time — for plain curl too — while the page
+# of the oldest video on YouTube, asked four times in between, kept loading: a fixed old
+# video would miss it. Only the response head of the video's page is read. A page that
+# says "Sign in to confirm you're not a bot" is not the captcha and judges nothing: for a
+# visitor without an account it showed on nearly every exit measured.
+set -uo pipefail
+[ -r /etc/default/@P@ ] && . /etc/default/@P@
+S=(--socks5-hostname "${BIND:-127.0.0.1}:${SOCKS_PORT:-1080}")
+ci=/opt/@P@/curl-impersonate
+n="$(ls "$ci" 2>/dev/null | sed -n 's/^curl_chrome\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1)"
+if [ -z "$n" ] || [ ! -x "$ci/curl-impersonate" ]; then
+  echo "ERROR — no curl-impersonate build is in $ci: re-run the installer"; exit 5
+fi
+G=("$ci/curl_chrome$n" -s "${S[@]}")
+d="$(mktemp -d)" || { echo "inconclusive (no temp dir)"; exit 2; }
+trap 'rm -rf "$d"' EXIT
+SORRY='^location: *https://[^/]*(google\.[a-z.]+|youtube\.com)/sorry/'
+
+"${G[@]}" --max-time 20 -D "$d/fhead" -o "$d/feed" \
+  'https://www.youtube.com/feeds/videos.xml?channel_id=UCBR8-60-B28hp2BmDPdntcQ' 2>/dev/null
+if grep -qiE "$SORRY" "$d/fhead" 2>/dev/null; then
+  echo "CAPTCHA — Google sends a browser on this exit to /sorry (YouTube's feed)"; exit 3
+fi
+id="$(grep -oE '<yt:videoId>[A-Za-z0-9_-]{11}<' "$d/feed" 2>/dev/null | head -1 | cut -c13-23)"
+if [ -z "$id" ]; then
+  fc="$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' "$d/fhead" 2>/dev/null)"
+  echo "inconclusive (the feed answered ${fc:-nothing}, without a video)"; exit 2
+fi
+
+# Its body is cut after the first byte: only the response head decides.
+"${G[@]}" --max-time 20 -D "$d/whead" -o - "https://www.youtube.com/watch?v=$id" 2>/dev/null \
+  | head -c 1 >/dev/null
+if grep -qiE "$SORRY" "$d/whead" 2>/dev/null; then
+  echo "CAPTCHA — Google sends a browser opening a current video on this exit to /sorry"; exit 3
+fi
+vc="$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' "$d/whead" 2>/dev/null)"
+[ "$vc" = 200 ] && { echo "ok — a browser gets the page of a current video"; exit 0; }
+echo "inconclusive (the video page answered ${vc:-nothing})"; exit 2
+YTC
+chmod 755 "/usr/local/sbin/$P-youtube-check"
 
 # ---- watchdog ---------------------------------------------------------------
-cat > /usr/local/sbin/vps-psiphon-watchdog <<'WD'
-#!/usr/bin/env bash
-# Rotation triggers, in order of how certain they are:
-#   1. tunnel dead    — SOCKS does not answer.
-#   2. denied country — Google places this exit in a sanctioned or Google-blocked
-#      region. Checked first and in EVERY mode: under auto with no OK_REGIONS the
-#      allow-list judges nothing, which is precisely when a sanctioned exit would go
-#      unnoticed. The two lists are not alternatives — acceptable countries are a
-#      closed, short set, dangerous ones an open one, so the latter is named and
-#      checked unconditionally.
-#   3. wrong country  — Google's verdict about this exit, published in YouTube's page
-#      source as "GL":"XX", is not one we accept. This is what makes Cloudflare WARP
-#      unusable for region-gated services: WARP reads back as the client's own
-#      country. Not every mismatch weighs the same — Psiphon is used mostly from
-#      America, so Google has reclassified many of its exits as US, which is harmless;
-#      a rewrite to a sanctioned region is trigger 2.
-#   4. stalled tunnel — SOCKS answers the liveness probe, yet no HTTP request through
-#      the tunnel completes. Judged by the ABSENCE of a response, never by its size,
-#      so a captcha page is not mistaken for a stall.
-#   5. slow tunnel    — the exit answers from an accepted country but carries almost
-#      nothing. Psiphon picks its server per tunnel, so a bad pick stays until
-#      something forces a reconnect while liveness and country read green throughout;
-#      without this gate a 30-90x collapse is invisible. Measured on the YouTube fetch
-#      below, and skipped for THROUGHPUT_GRACE_SEC after a start while the tunnel is
-#      still ramping.
-#   6. refused by target — a service the exit is for (PROBE_URLS) turns it away with
-#      403 or 451 while every check above reads green. Google refuses single Psiphon
-#      exits per service: gemini.google.com answered 403 through an exit that YouTube
-#      judged healthy, fast and US, for hours, until a rotation was made by hand.
-#
-#   7. Gemini refuses — GEMINI_CHECK=1 (the default): Gemini itself is asked at every
-#      check, since its answer about an exit can change while the tunnel lasts. Error
-#      1060 arrives on a page that answers 200, so trigger 6 never sees it. One refusal
-#      is decisive: it rotates without waiting for the failure window (the cooldown
-#      still applies). Ported from vps-psiphon, as is trigger 8.
-#   8. browser captcha — IMPERSONATE=1 only: the Gemini check's page, fetched with a
-#      browser's handshake, is redirected to www.google.com/sorry. Where that host
-#      leaves from another address, the captcha cannot be solved; decisive as well.
-#
-# Google's /sorry captcha for plain curl (below) is recorded but never rotates on its
-# own: a human solves one in seconds, and churning the tunnel over it costs more than
-# it saves.
-#
-# Failures belong to the tunnel they were counted on: a tunnel started by anything —
-# this watchdog, `rotate`, `region`, the installer, a crash — begins with an empty
-# window, and a check during which the tunnel restarted is not judged at all. Rotations
-# that keep not helping back off (ROTATE_COOLDOWN_MAX), and a Gemini check that keeps
-# settling nothing raises an alert, because a check that has gone stale against a change
-# on Google's side looks exactly like a healthy exit.
-set -uo pipefail
-. /etc/default/vps-psiphon
-@@SHARED_FUNCS@@
-LOG=/var/log/vps-psiphon-watchdog.log
-STATE=/var/lib/vps-psiphon-watchdog.state
-S=(--socks5-hostname "${BIND:-127.0.0.1}:${SOCKS_PORT}")
-touch "$LOG" 2>/dev/null
-log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG"; }
-
-# One writer at a time. `vps-psiphon rotate`, `region` and `update-image` take the same
-# lock: without it a manual rotate landing mid-check restarts the tunnel twice, and
-# both sides rewrite the state and env files under each other. A check that finds the
-# lock taken is skipped, not queued — the next timer tick is ten minutes away.
-exec 9>/run/vps-psiphon.lock
-if ! flock -n 9; then
-  log "skipped: another vps-psiphon operation (installer or a manual command) holds the lock"
-  exit 0
-fi
-
-# Telegram, sent directly rather than through the tunnel: an alert about a dead tunnel
-# must not depend on it. The token is part of the URL, so it reaches curl through a
-# config on stdin — never argv, where any local user could read it in ps.
-notify() {
-  [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] || return 0
-  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
-    | curl -s -o /dev/null --max-time 10 -K - \
-        --data-urlencode "chat_id=${TG_CHAT}" \
-        ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
-        --data-urlencode "text=vps-psiphon @ $(hostname): $*" >/dev/null 2>&1 || true
-}
-
-fails=0; last_rotate=0; captcha=0; window=""; rotations=0; last_reason=""; denied_gl=""
-refused_seen=""; tunnel=""; futile=0; backoff_seen=0; gem_streak=0; gem_stale_seen=0
-imp_missing_seen=0; run_mode_seen=""
-# shellcheck source=/dev/null
-[ -r "$STATE" ] && . "$STATE"
-# Everything comes back from a file that is sourced, and goes back into it. Each value
-# is held to the form this script writes, or starts over: a counter is a plain decimal
-# of at most 12 digits (a leading zero would read as octal, "08" as an error, and a huge
-# one would overflow into a cooldown that never ends); a flag is 0 or 1; the window is
-# a string of 0s and 1s. Nothing else is carried forward, so a bad value cannot repeat.
-for v in last_rotate rotations futile gem_streak; do
-  if [[ "${!v}" =~ ^[0-9]{1,12}$ ]]; then printf -v "$v" '%s' "$((10#${!v}))"; else printf -v "$v" 0; fi
-done
-for v in captcha backoff_seen gem_stale_seen imp_missing_seen; do
-  case "${!v}" in 0|1) : ;; *) printf -v "$v" 0 ;; esac
-done
-[[ "$window" =~ ^[01]{0,64}$ ]] || window=""
-[[ "$denied_gl" =~ ^([A-Z]{2})?$ ]] || denied_gl=""
-# A last rotation in the future — the clock stepped back, say — would hold every
-# rotation until the clock caught up; counted from now instead, it holds one cooldown.
-[ "$last_rotate" -gt "$(date +%s)" ] && last_rotate="$(date +%s)"
-# Tuning from the env file, held to sane numbers: a threshold of 0 would rotate a
-# healthy tunnel at every cooldown.
-[[ "${FAIL_THRESHOLD:-}" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$FAIL_THRESHOLD))" -ge 1 ] && FAIL_THRESHOLD=$((10#$FAIL_THRESHOLD)) || FAIL_THRESHOLD=2
-[[ "${FAIL_WINDOW:-}" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$FAIL_WINDOW))" -ge 1 ] && FAIL_WINDOW=$((10#$FAIL_WINDOW)) || FAIL_WINDOW=5
-[[ "${GEMINI_STALE_CHECKS:-}" =~ ^[0-9]{1,4}$ ]] && [ "$((10#$GEMINI_STALE_CHECKS))" -ge 1 ] && GEMINI_STALE_CHECKS=$((10#$GEMINI_STALE_CHECKS)) || GEMINI_STALE_CHECKS=18
-
-# %q: the reason carries spaces, quotes and parentheses, and this file is sourced.
-save_state() {
-  {
-    # No fails: it is always counted afresh from the window.
-    printf 'last_rotate=%q\ncaptcha=%q\nwindow=%q\nrotations=%q\n' \
-      "$last_rotate" "$captcha" "$window" "$rotations"
-    printf 'last_reason=%q\ndenied_gl=%q\nrefused_seen=%q\ntunnel=%q\nfutile=%q\nbackoff_seen=%q\n' \
-      "$last_reason" "$denied_gl" "$refused_seen" "$this_tunnel" "$futile" "$backoff_seen"
-    printf 'gem_streak=%q\ngem_stale_seen=%q\nimp_missing_seen=%q\nrun_mode_seen=%q\n' \
-      "$gem_streak" "$gem_stale_seen" "$imp_missing_seen" "$run_mode_seen"
-  } > "$STATE"
-}
-
-# Every tunnel the client brings up, with its protocol: after a rotation, after the
-# client's own reconnect inside a running container, after any restart. The client
-# stores the parameters of each tunnel that connected, one record per server, with the
-# time it connected and its protocol; the record outlives the container. Each tunnel is
-# logged once; the first run after an install starts from the container's own start.
-# This is where the in-proxy exclusion shows: no INPROXY-WEBRTC-… line while it holds.
-SEEN=/var/lib/vps-psiphon-watchdog.seen
-DB="${CONF_DIR:-/opt/vps-psiphon/config}/ca.psiphon.PsiphonTunnel.tunnel-core/datastore/psiphon.boltdb"
-log_tunnels() {
-  local last="" max ts proto ns
-  [ -r "$SEEN" ] && last="$(cat "$SEEN" 2>/dev/null)"
-  # Nanoseconds since 1970 are 19 digits; anything longer would overflow, and a leading
-  # zero would read as octal. Either starts over from the container's start.
-  if [[ "$last" =~ ^[1-9][0-9]{0,18}$ ]]; then last=$((10#$last)); else last=""; fi
-  if ! [[ "$last" =~ ^[0-9]+$ ]]; then
-    # No container, no start time: `date -d ""` would read as midnight and log the day.
-    last="$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-vps-psiphon}" 2>/dev/null)"
-    [ -n "$last" ] || return 0
-    last="$(date -d "$last" +%s%N 2>/dev/null)"
-    [[ "$last" =~ ^[0-9]+$ ]] || return 0
-    last=$(( last - 60000000000 ))
-  fi
-  [ -r "$DB" ] || return 0
-  max="$last"
-  # Times carry nanoseconds of varying length, so they are compared as numbers.
-  while read -r ns proto ts; do
-    [[ "$ns" =~ ^[1-9][0-9]{0,18}$ ]] || continue
-    [ "$ns" -gt "$last" ] || continue
-    log "tunnel up: $proto (dialled at $ts)"
-    [ "$ns" -gt "$max" ] && max="$ns"
-  done < <(grep -aoE '"LastUsedTimestamp":"[^"]+"[^{}]{0,600}"TunnelProtocol":"[A-Z0-9-]+"' "$DB" 2>/dev/null \
-             | sed -E 's/"LastUsedTimestamp":"([^"]+)".*"TunnelProtocol":"([^"]+)"/\1 \2/' | sort -u \
-             | while read -r ts proto; do
-                 printf '%s %s %s\n' "$(date -d "$ts" +%s%N 2>/dev/null || echo 0)" "$proto" "$ts"
-               done | sort -n)
-  printf '%s\n' "$max" > "$SEEN"
-}
-log_tunnels
-
-# The tunnel this check is about, by the container's start time.
-this_tunnel="$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-vps-psiphon}" 2>/dev/null)"
-if [ "$tunnel" != "$this_tunnel" ]; then
-  # Whatever restarted it, the fresh tunnel starts from zero instead of inheriting a
-  # reading that was never its own: one slow check of its own would otherwise complete
-  # the old tunnel's window and rotate it away. It is a new exit, so the once-only
-  # alerts start over too. The cooldown and the back-off are about rotations, not
-  # tunnels, and carry on.
-  [ -n "$tunnel" ] && [ -n "$window" ] && log "new tunnel (started ${this_tunnel:-?}): the failure window starts over"
-  window=""; denied_gl=""; refused_seen=""
-fi
-
-# What the launcher made of the last start (see vps-psiphon-run). "unedited" means it
-# could not read psiphon.config in the shape it edits, so in-proxy is NOT kept out: said
-# once, when it first happens.
-run_mode="$(awk '{print $2}' /var/lib/vps-psiphon-run.state 2>/dev/null)"
-if [ -n "$run_mode" ] && [ "$run_mode" != "$run_mode_seen" ]; then
-  if [ "$run_mode" = unedited ]; then
-    log "launcher could not edit psiphon.config: in-proxy is not excluded on this tunnel"
-    notify "the launcher could not edit psiphon.config (not in the shape it knows), so in-proxy is NOT kept out of this tunnel. See journalctl -u vps-psiphon and $CONF_DIR/psiphon.config"
-  elif [ "$run_mode" = pending ]; then
-    # The image seeded the config itself, so this tunnel runs on its template: in-proxy
-    # not kept out, auto as SG. Every rotation starts on an empty directory, so until
-    # the template can be read again (a changed image, say) no start ever catches up.
-    log "launcher could not seed psiphon.config from the image: in-proxy is not excluded on this tunnel"
-    notify "the launcher could not seed psiphon.config from the image's template, so this tunnel runs on the image's own config: in-proxy is NOT kept out, and auto exits through the template's SG. Every rotation repeats this. See journalctl -u vps-psiphon"
-  fi
-  run_mode_seen="$run_mode"
-fi
-
-alive=0
-# Retry once: a check that races tunnel establishment (boot, restart, rotate)
-# would otherwise log a failure the tunnel never actually had.
-for attempt in 1 2; do
-  code="$(curl -s -o /dev/null --max-time 20 "${S[@]}" -w '%{http_code}' \
-          https://www.gstatic.com/generate_204 2>/dev/null || true)"
-  [ "$code" = "204" ] && { alive=1; break; }
-  [ "$attempt" = 1 ] && sleep 15
-done
-
-reason=""; gl=""; kbps=""; refused=""
-if [ "$alive" = 0 ]; then
-  reason="socks-dead"
-else
-  # One fetch serves two checks: the country verdict and how fast it arrived.
-  ytf="$(mktemp)"
-  # The status code is read alongside the rate: the two failures below are told apart
-  # by whether an HTTP transaction completed at all, not by how big it was.
-  # curl prints -w even when it gives up at --max-time, so a fallback must not be
-  # APPENDED to that output: "12345 200" followed by "0 000" reads back as status 000,
-  # and a transfer that had its response and ran out of time judged as a stall. Only an
-  # empty or malformed answer falls back.
-  # Its exit status is kept: 28 is curl giving up at --max-time, which tells a slow
-  # transfer that had its response apart from one that finished.
-  probe="$(LC_ALL=C curl -s --max-time 25 "${S[@]}" -H 'Accept-Language: en-US' \
-           -o "$ytf" -w '%{speed_download} %{http_code}' https://www.youtube.com/ 2>/dev/null)"
-  yrc=$?
-  spd="${probe%% *}"; spd="${spd%%.*}"; ytcode="${probe##* }"
-  case "$spd" in ''|*[!0-9]*) spd=0 ;; esac
-  case "$ytcode" in [0-9][0-9][0-9]) : ;; *) ytcode=000 ;; esac
-  gl="$(grep -oE '"GL":"[A-Z]{2}"' "$ytf" 2>/dev/null | head -1 | cut -d'"' -f4)"
-  got="$(stat -c %s "$ytf" 2>/dev/null || echo 0)"
-  rm -f "$ytf"
-  kbps=$(( spd / 1024 ))
-  if [ -n "$gl" ]; then
-    # Deny runs first and in every mode: under auto with no OK_REGIONS the allow-list
-    # below is empty by definition and judges nothing.
-    denied=0
-    case " ${DENY_REGIONS:-} " in
-      *" $gl "*) reason="denied-country (Google sees $gl — sanctioned or Google-blocked)"; denied=1 ;;
-    esac
-    # Alerted once per country, not on every check until the rotation lands.
-    if [ "$denied" = 1 ] && [ "$denied_gl" != "$gl" ]; then
-      notify "exit is seen as $gl (denied) — rotating once the failure window fills"
-    fi
-    [ "$denied" = 1 ] && denied_gl="$gl" || denied_gl=""
-    # What we ASK Psiphon for and what we ACCEPT from Google are different lists:
-    # Google rewrites many exits to US whatever country they report, so judging the
-    # verdict against the request rotated a fast, healthy FR exit away for nothing.
-    if [ "$denied" = 0 ]; then
-      acc="${ACCEPT_REGIONS:-}"
-      if [ -z "$acc" ]; then
-        if [ -n "${REGION_POOL:-}${EGRESS_REGION:-}" ]; then
-          # Everything requested — the pool, plus a region pinned outside it by hand
-          # — and US, the one harmless rewrite. Deduplicated for the log line.
-          for r in ${REGION_POOL:-} ${EGRESS_REGION:-} US; do
-            case " $acc " in *" $r "*) ;; *) acc="${acc:+$acc }$r" ;; esac
-          done
-        else
-          # Auto with an operator-set allow-list behaves as always; auto with neither
-          # leaves the deny-list as the only country check, as documented.
-          acc="${OK_REGIONS:-}"
-        fi
-      fi
-      if [ -n "$acc" ] && [ "$acc" != any ]; then
-        case " $acc " in
-          *" $gl "*) : ;;
-          *) reason="wrong-country (Google sees $gl; asked ${EGRESS_REGION:-auto}, accepted '$acc')" ;;
-        esac
-      fi
-    fi
-  fi
-  # Throughput gate. A truncated fetch is itself a symptom, so a partial download still
-  # counts once it carries enough bytes for a rate to mean anything. Rotating drops
-  # every live client connection, hence the failure window and the cooldown below.
-  #
-  # Tunnel age, so a rate measured while it is still ramping is recorded but not
-  # judged. An unknown age (no docker, renamed container) reads as old rather than
-  # young: disabling the gate on a failed lookup is the worse of the two mistakes.
-  up_for=999999
-  started="$this_tunnel"
-  [ -n "$started" ] && up_for=$(( $(date +%s) - $(date -d "$started" +%s 2>/dev/null || echo 0) ))
-  # A tunnel that completes no HTTP transaction at all, seconds after SOCKS answered
-  # the liveness probe, is broken — and it used to read as healthy, since a zero-byte
-  # fetch falls straight through the 50 KB rate gate below and logs "0 KB/s" with no
-  # verdict. Judged by the ABSENCE of a response, never by a small one: a captcha is a
-  # small response, and rotating on a captcha is deliberately not wanted. `ytcode` is
-  # named apart from the liveness probe's `code` so that reordering them cannot pass
-  # silently.
-  if [ -z "$reason" ] && [ "$ytcode" = "000" ]; then
-    reason="stalled-tunnel (no HTTP response in 25s while SOCKS answered)"
-  fi
-  if [ -z "$reason" ] && [ "${MIN_THROUGHPUT_KBPS:-0}" -gt 0 ] && [ "$got" -ge 50000 ]; then
-    if [ "$kbps" -lt "${MIN_THROUGHPUT_KBPS}" ]; then
-      if [ "$up_for" -lt "${THROUGHPUT_GRACE_SEC:-900}" ]; then
-        log "slow (${kbps} KB/s) but the tunnel is ${up_for}s old — still ramping, not judged"
-      else
-        reason="slow-tunnel (${kbps} KB/s < ${MIN_THROUGHPUT_KBPS} KB/s floor)"
-      fi
-    fi
-  fi
-  # A response that arrived but could not finish in 25 s is slow whatever its size.
-  # Below 50 KB the rate gate above does not look at it, and it is not a stall either —
-  # so without this it passed as healthy. Part of the throughput gate: off with it, and
-  # held back during the same grace period. A captcha is small and finishes at once,
-  # so it never lands here.
-  if [ -z "$reason" ] && [ "$yrc" = 28 ] && [ "$ytcode" != 000 ] \
-     && [ "${MIN_THROUGHPUT_KBPS:-0}" -gt 0 ]; then
-    if [ "$up_for" -lt "${THROUGHPUT_GRACE_SEC:-900}" ]; then
-      log "timed out at ${kbps} KB/s but the tunnel is ${up_for}s old — still ramping, not judged"
-    else
-      reason="slow-tunnel (timed out after 25s at ${kbps} KB/s, ${got} bytes)"
-    fi
-  fi
-  # The services the exit is for (PROBE_URLS). Only a refusal is judged: a 403 or 451
-  # is the target turning this address away, which a new exit fixes; a timeout, a 5xx
-  # or a redirect says nothing about the exit, and a dead tunnel is caught above.
-  # --max-filesize ends a healthy fetch after 64 KB — curl exits 63 with the status
-  # already known — so a check does not pull a whole app shell through the tunnel.
-  # Read into an array, not word-split, so a '?' in a URL is never taken for a glob.
-  read -r -a probe_urls <<< "${PROBE_URLS:-}"
-  for u in "${probe_urls[@]}"; do
-    pc="$(curl -s -o /dev/null --max-time 20 --max-filesize 65536 "${S[@]}" \
-          -H 'Accept-Language: en-US' -w '%{http_code}' "$u" 2>/dev/null)"
-    case "$pc" in
-      403|451) h="${u#*://}"; refused="${refused:+$refused, }${h%%/*} $pc" ;;
-    esac
-  done
-  if [ -n "$refused" ]; then
-    [ -z "$reason" ] && reason="refused-by-target ($refused through this exit)"
-    # Alerted once per refusal, like a denied country, not on every check until the
-    # rotation lands.
-    [ "$refused_seen" != "$refused" ] \
-      && notify "$refused through this exit — rotating once the failure window fills"
-    refused_seen="$refused"
-  else
-    refused_seen=""
-  fi
-  # Informational only, and logged on change so a captcha'd exit does not fill the log.
-  rd="$(curl -s -o /dev/null --max-time 25 "${S[@]}" -w '%{redirect_url}' \
-        'https://www.google.com/search?q=status' 2>/dev/null || true)"
-  now_captcha=0; case "$rd" in */sorry/*) now_captcha=1 ;; esac
-  if [ "$now_captcha" != "$captcha" ]; then
-    [ "$now_captcha" = 1 ] && log "note: Google now serves a captcha to this exit (informational, no action)" \
-                           || log "note: Google no longer serves a captcha to this exit"
-  fi
-  captcha="$now_captcha"
-fi
-
-# Gemini itself (trigger 7, and 8 with IMPERSONATE=1). Asked whenever the tunnel carries
-# HTTP at all; a dead or stalled one answers nothing worth reading. Bounded from outside
-# as well as inside, so a hung transfer cannot hold the lock past the next check.
-decisive=0; gem=""; grc=""
-if [ "${GEMINI_CHECK:-1}" = 1 ] && [ "$alive" = 1 ] && [ "${ytcode:-000}" != 000 ]; then
-  gem="$(timeout 200 /usr/local/sbin/vps-psiphon-gemini-check 2>/dev/null)"; grc=$?
-  gem="${gem%%$'\n'*}"   # one line into the log, whatever the check printed
-  case "$grc" in
-    0|1|3) : ;;
-    124) grc=2; gem="inconclusive (the check ran past 200 s and was stopped)" ;;
-    *)   grc=2; gem="${gem:-inconclusive (the check printed nothing)}" ;;
-  esac
-  log "gemini: $gem"
-  if [ "$grc" = 1 ]; then
-    decisive=1
-    reason="gemini-refused (error 1060 — one refusal is decisive)${reason:+; also $reason}"
-  elif [ "$grc" = 3 ]; then
-    decisive=1
-    reason="google-captcha (a browser on this exit is sent to /sorry — decisive)${reason:+; also $reason}"
-  fi
-  # A check that settles nothing for three hours protects nothing. That is how the
-  # upstream check failed silently for days when Gemini changed the frame of its
-  # refusal: every refusal read as "inconclusive" and nothing rotated. Said once.
-  if [ "$grc" = 2 ]; then
-    gem_streak=$(( gem_streak + 1 ))
-    if [ "$gem_streak" -ge "${GEMINI_STALE_CHECKS:-18}" ] && [ "$gem_stale_seen" = 0 ]; then
-      gem_stale_seen=1
-      log "gemini check has settled nothing for $gem_streak checks in a row — refusals are not being detected"
-      notify "the Gemini check has settled nothing for $gem_streak checks in a row (last: $gem). Refusals are not being detected: Google may have changed its answer, or Gemini fails for this host. Compare: vps-psiphon gemini --direct"
-    fi
-  else
-    [ "$gem_stale_seen" = 1 ] && log "gemini check settles again: $gem"
-    gem_streak=0; gem_stale_seen=0
-  fi
-  # A build asked for and missing (a re-run could not fetch one) is said once.
-  # A build without a curl_chromeN wrapper watches nothing either: the check then goes by
-  # plain curl, exactly as with no build.
-  if [ "${IMPERSONATE:-0}" = 1 ] && { [ ! -x /opt/vps-psiphon/curl-impersonate/curl-impersonate ] ||
-       [ -z "$(find /opt/vps-psiphon/curl-impersonate -maxdepth 1 -regex '.*/curl_chrome[0-9]+' -print -quit 2>/dev/null)" ]; }; then
-    [ "$imp_missing_seen" = 0 ] \
-      && notify "IMPERSONATE=1, but no curl-impersonate build is installed: the browser captcha is not watched. Re-run the installer to fetch one."
-    imp_missing_seen=1
-  else
-    imp_missing_seen=0
-  fi
-fi
-
-# A restart during the check — the installer, `rotate`, `region`, a crash — leaves
-# readings that belong to neither tunnel, and judging them would rotate the fresh one
-# for nothing (or a decisive failure would). The readings are not counted; the state is
-# still saved — the once-only alerts already sent must stay sent — under the tunnel the
-# check began on, so the next check finds a new one and starts it clean.
-if [ "$this_tunnel" != "$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-vps-psiphon}" 2>/dev/null)" ]; then
-  log "check not judged: the tunnel restarted during it${reason:+ (it read: $reason)}"
-  save_state
-  exit 0
-fi
-
-# Failures are counted over a window of recent checks. Consecutive ones are the wrong
-# unit: the tunnel that most needs rotating is degraded rather than dead, and it passes
-# every other check — which reset the counter and put rotation out of reach.
-if [ -z "$reason" ]; then
-  # Recovery is the first pass after a failed check, said once — not every pass while
-  # an older failure still sits in the window.
-  [ "${window: -1}" = 1 ] && log "recovered (exit $(curl -s --max-time 15 "${S[@]}" https://api.ipify.org 2>/dev/null), country ${gl:-?})"
-  window="${window}0"
-  # A passing check ends a run of rotations that did not help.
-  if [ "$futile" -gt 0 ]; then
-    [ "$backoff_seen" = 1 ] && log "a check passes again after $futile rotations: the back-off is over"
-    futile=0; backoff_seen=0
-  fi
-else
-  window="${window}1"
-fi
-# Trimmed only when already longer than the window: in bash a negative offset larger
-# than the string yields the EMPTY string, not the whole of it — which would silently
-# forget every failure until the window had filled.
-[ "${#window}" -gt "${FAIL_WINDOW:-5}" ] && window="${window: -${FAIL_WINDOW:-5}}"
-ones="${window//0/}"; fails="${#ones}"
-[ -n "$reason" ] && log "check failed ($reason), $fails of the last ${#window} checks"
-[ -n "$reason" ] && last_reason="$reason"
-# Always record the rate: this is the history that makes a slow decline legible.
-[ -n "$kbps" ] && log "throughput ${kbps} KB/s (country ${gl:-?})"
-
-# The cooldown between rotations, backed off while rotations keep not helping: after
-# three in a row with no passing check between them, it doubles with each further one,
-# up to ROTATE_COOLDOWN_MAX. A fault that follows the host instead of the exit — Google
-# refusing the whole pool, an upstream outage, a check gone stale — would otherwise drop
-# every live connection on every cooldown, forever.
-cool="${ROTATE_COOLDOWN:-1800}"; cap="${ROTATE_COOLDOWN_MAX:-7200}"
-if [[ "$cool" =~ ^[0-9]{1,7}$ ]]; then cool=$((10#$cool)); else cool=1800; fi
-if [[ "$cap" =~ ^[0-9]{1,7}$ ]]; then cap=$((10#$cap)); else cap=7200; fi
-[ "$cap" -lt "$cool" ] && cap="$cool"
-cooldown_after() {
-  local c="$cool" k="$1"
-  while [ "$k" -ge 3 ] && [ "$c" -lt "$cap" ]; do c=$(( c * 2 )); k=$(( k - 1 )); done
-  [ "$c" -gt "$cap" ] && c="$cap"
-  printf '%s' "$c"
-}
-wait_s="$(cooldown_after "$futile")"
-
-# A decisive failure (Gemini's refusal, the browser captcha) does not wait for the
-# window; everything else needs FAIL_THRESHOLD of the last FAIL_WINDOW checks.
-due=0
-{ [ "$fails" -ge "${FAIL_THRESHOLD:-2}" ] || [ "$decisive" = 1 ]; } && due=1
-now=$(date +%s)
-if [ "$due" = 1 ] && [ $((now - last_rotate)) -ge "$wait_s" ]; then
-  old="$(curl -s --max-time 15 "${S[@]}" https://api.ipify.org 2>/dev/null || echo '?')"
-  log "rotating away from exit $old"
-  moved="$(/usr/local/sbin/vps-psiphon-advance-region 2>/dev/null)"
-  [ -n "$moved" ] && log "region $moved"
-  # On an empty config directory, or the client draws the same server again (see
-  # fresh_start in the installer).
-  fresh_start 2>>"$LOG"
-  sleep 45
-  new="$(curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || echo '?')"
-  log "rotated: $old -> $new"
-  log_tunnels
-  if [ -z "$new" ] || [ "$new" = '?' ]; then
-    notify "rotated away from $old (${last_reason:-?}) — and the new tunnel does not answer yet"
-  else
-    notify "rotated $old -> $new${moved:+, region $moved} (${last_reason:-?})"
-  fi
-  # A refusal on the new exit is news again, so the once-only alerts start over.
-  fails=0; window=""; last_rotate=$now; rotations=$((rotations + 1)); denied_gl=""; refused_seen=""
-  futile=$(( futile + 1 ))
-  if [ "$futile" -ge 3 ] && [ "$backoff_seen" = 0 ]; then
-    backoff_seen=1
-    log "$futile rotations in a row without a passing check: backing off, the next waits $(cooldown_after "$futile")s"
-    notify "$futile rotations in a row have not brought a passing check (last: ${last_reason:-?}). The fault likely follows this host rather than the exit, so rotations now back off: the next in $(cooldown_after "$futile")s, at most every ${cap}s."
-  fi
-  # The tunnel just started is the one the next check judges, and it starts clean.
-  this_tunnel="$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-vps-psiphon}" 2>/dev/null)"
-elif [ "$due" = 1 ]; then
-  held="rotation due but held: $(( wait_s - (now - last_rotate) ))s of the ${wait_s}s cooldown left"
-  [ "$futile" -ge 3 ] && held="$held (backed off after $futile rotations that did not help)"
-  log "$held"
-fi
-
-save_state
-
-# node_exporter textfile collector. Written to a temporary file in the same directory
-# and renamed, so a scrape never reads half a file.
-if [ -n "${METRICS_DIR:-}" ] && [ -d "$METRICS_DIR" ]; then
-  mf="$(mktemp "$METRICS_DIR/.vps-psiphon.prom.XXXXXX" 2>/dev/null)" && {
-    {
-      echo '# HELP vps_psiphon_up 1 if the SOCKS5 liveness probe succeeded on the last check.'
-      echo '# TYPE vps_psiphon_up gauge'
-      echo "vps_psiphon_up $alive"
-      echo '# HELP vps_psiphon_check_ok 1 if the last check found nothing to rotate for.'
-      echo '# TYPE vps_psiphon_check_ok gauge'
-      echo "vps_psiphon_check_ok $([ -z "$reason" ] && echo 1 || echo 0)"
-      if [ -n "$kbps" ]; then
-        echo '# HELP vps_psiphon_throughput_kbps Rate of the watchdog YouTube fetch, KB/s.'
-        echo '# TYPE vps_psiphon_throughput_kbps gauge'
-        echo "vps_psiphon_throughput_kbps $kbps"
-      fi
-      echo '# HELP vps_psiphon_window_failures Failed checks within the failure window.'
-      echo '# TYPE vps_psiphon_window_failures gauge'
-      echo "vps_psiphon_window_failures $fails"
-      echo '# HELP vps_psiphon_rotations_total Rotations made by the watchdog.'
-      echo '# TYPE vps_psiphon_rotations_total counter'
-      echo "vps_psiphon_rotations_total $rotations"
-      echo '# HELP vps_psiphon_last_rotate_timestamp_seconds Time of the last watchdog rotation.'
-      echo '# TYPE vps_psiphon_last_rotate_timestamp_seconds gauge'
-      echo "vps_psiphon_last_rotate_timestamp_seconds $last_rotate"
-      echo '# HELP vps_psiphon_captcha 1 if Google serves a captcha to this exit.'
-      echo '# TYPE vps_psiphon_captcha gauge'
-      echo "vps_psiphon_captcha $captcha"
-      echo '# HELP vps_psiphon_target_refused 1 if a PROBE_URLS target refused this exit (403/451) on the last check.'
-      echo '# TYPE vps_psiphon_target_refused gauge'
-      echo "vps_psiphon_target_refused $([ -n "$refused" ] && echo 1 || echo 0)"
-      if [ -n "$grc" ]; then
-        echo '# HELP vps_psiphon_gemini_result Last Gemini check: 0 ok, 1 refused (1060), 2 inconclusive, 3 browser captcha.'
-        echo '# TYPE vps_psiphon_gemini_result gauge'
-        echo "vps_psiphon_gemini_result $grc"
-      fi
-      echo '# HELP vps_psiphon_gemini_inconclusive_streak Gemini checks in a row that settled nothing.'
-      echo '# TYPE vps_psiphon_gemini_inconclusive_streak gauge'
-      echo "vps_psiphon_gemini_inconclusive_streak $gem_streak"
-      echo '# HELP vps_psiphon_rotation_cooldown_seconds Cooldown the next rotation waits, back-off included.'
-      echo '# TYPE vps_psiphon_rotation_cooldown_seconds gauge'
-      echo "vps_psiphon_rotation_cooldown_seconds $(cooldown_after "$futile")"
-      echo '# HELP vps_psiphon_inproxy_excluded 1 if the last start kept in-proxy out (tactics off).'
-      echo '# TYPE vps_psiphon_inproxy_excluded gauge'
-      echo "vps_psiphon_inproxy_excluded $([ "$run_mode" = no-inproxy ] && echo 1 || echo 0)"
-      if [ -n "$gl" ]; then
-        echo "# HELP vps_psiphon_country_info Google's country verdict about this exit."
-        echo '# TYPE vps_psiphon_country_info gauge'
-        echo "vps_psiphon_country_info{gl=\"$gl\"} 1"
-      fi
-      echo '# HELP vps_psiphon_last_check_timestamp_seconds Time of the last watchdog check.'
-      echo '# TYPE vps_psiphon_last_check_timestamp_seconds gauge'
-      echo "vps_psiphon_last_check_timestamp_seconds $(date +%s)"
-    } > "$mf" && chmod 644 "$mf" && mv -f "$mf" "$METRICS_DIR/vps-psiphon.prom" || rm -f "$mf"
-  }
-fi
-WD
-put_shared_funcs /usr/local/sbin/vps-psiphon-watchdog
-chmod 755 /usr/local/sbin/vps-psiphon-watchdog
-touch /var/log/vps-psiphon-watchdog.log
-# The watchdog appends a few lines every ten minutes, forever. copytruncate because it
+# The watchdog appends a few lines every five minutes, forever. copytruncate because it
 # opens the file per line and holds nothing to signal.
 if [ -d /etc/logrotate.d ]; then
-  cat > /etc/logrotate.d/vps-psiphon <<'LR'
-/var/log/vps-psiphon-watchdog.log {
+  put "/etc/logrotate.d/$P" <<'LR'
+/var/log/@P@-watchdog.log {
     weekly
     rotate 4
     compress
@@ -1959,51 +1307,454 @@ if [ -d /etc/logrotate.d ]; then
 LR
 fi
 
+put "/usr/local/sbin/$P-watchdog" <<'WD'
+#!/usr/bin/env bash
+# Rotation triggers. Each rotates at the first failure except a slow tunnel (5), which
+# waits for FAIL_THRESHOLD failures in a row:
+#   1. tunnel dead       — SOCKS does not answer.
+#   2. denied country    — Google places the exit in DENY_REGIONS. Checked first.
+#   3. country mismatch  — Google's verdict ("GL":"XX" in YouTube's page source) is not
+#      the country Psiphon reports for the server. Such an address is one Google has
+#      reclassified, and it breaks Google's AI services: of 59 exits measured in one
+#      night, all 12 mismatched ones broke Gemini or AI Studio, while genuine US exits,
+#      where both sides say US, all worked. The fault is the disagreement, not any
+#      country — so there is no allow-list of verdicts.
+#   4. stalled tunnel    — SOCKS answers, yet no HTTP request through the tunnel
+#      completes. Judged by the absence of a response, so a captcha is not a stall.
+#   5. slow tunnel       — the exit carries almost nothing. Psiphon picks its server
+#      per tunnel, so a bad pick stays until something forces a reconnect. Judged
+#      from the first check, ~5 minutes into a tunnel; the ramp takes a minute or two.
+#      Measured on a download of BULK_TEST_MB after its first byte, so a queue in a
+#      busy tunnel is logged but not read as slowness; at 0, on the YouTube page.
+#   6. Gemini refuses    — asked at every check, like everything above; Gemini keeps a
+#      geo-check of its own, and its answer about an exit can change while the tunnel
+#      lasts. Error 1060 rotates at once, without waiting for a second failure.
+#   7. Gemini captcha    — with IMPERSONATE_GEMINI=1 only: the Gemini check's page,
+#      fetched with a browser's handshake, is redirected to www.google.com/sorry. Where
+#      that host leaves from another address, the captcha cannot be solved, so it rotates
+#      at once. No request is added: it is the page the Gemini check fetches anyway. Its
+#      message goes with the same handshake, but a redirect of the message alone is only
+#      logged.
+#   8. denied behind the captcha — the Gemini check's message is sent to /sorry, which
+#      hides Gemini's own verdict, and Google Search places the exit in DENY_REGIONS.
+#      Search is asked only then. Rotates at once.
+#   9. YouTube captcha   — with IMPERSONATE_YOUTUBE=1 only: the page of a current YouTube
+#      video, opened with a browser's handshake, is redirected to www.google.com/sorry.
+#      Rotates at once. Asked before Gemini: an exit it rotates is not asked further.
+# With a pool (TUNNEL_POOL_SIZE > 1) every probe rides whichever tunnel takes its
+# connection: a bad tunnel is caught when a probe lands on it, SOCKS is dead only when
+# every tunnel is, and a rotation restarts the whole pool.
+set -uo pipefail
+. /etc/default/@P@
+LOG=/var/log/@P@-watchdog.log
+STATE=/var/lib/@P@-watchdog.state
+S=(--socks5-hostname "${BIND:-127.0.0.1}:${SOCKS_PORT}")
+touch "$LOG" 2>/dev/null
+log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG"; }
+
+# Telegram, sent directly rather than through the tunnel: an alert about a dead tunnel
+# must not depend on it. The token is part of the URL, so it reaches curl through a
+# config on stdin — never argv, where any local user could read it in ps.
+notify() {
+  [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] || return 0
+  local text="$1"
+  [ "${TG_LANG:-en}" != ru ] || text="$2"
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
+    | curl -s -o /dev/null --max-time 10 -K - \
+        --data-urlencode "chat_id=${TG_CHAT}" \
+        ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
+        --data-urlencode "text=vps-psiphon @ $(hostname): $text" >/dev/null 2>&1 || true
+}
+
+# The watchdog keeps its technical reasons in the log, in English, so the journal stays
+# greppable whichever language the alerts are in. Russian alerts render the reason here.
+tg_reason_ru() {
+  local reason="${1%%; also *}"
+  local country="${reason#*Google sees }"
+  local slow='^slow-tunnel \(([0-9]+) KB/s < ([0-9]+) KB/s floor\)$'
+  if [[ "$reason" =~ $slow ]]; then
+    printf 'низкая скорость: %s КБ/с при минимуме %s КБ/с' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    case "$reason" in
+      socks-dead)        printf 'SOCKS-прокси не ответил' ;;
+      stalled-tunnel*)   printf 'SOCKS-прокси отвечает, но HTTP-ответа нет за 25 с' ;;
+      denied-country*)   printf 'Google определил регион %s: он запрещён в настройках' "${country%% *}" ;;
+      country-mismatch*) printf 'регион по данным Google: %s' "${country%%,*}" ;;
+      refused-by-target*) printf 'сайт отказал в доступе через этот IP (%s)' "${reason#refused-by-target (}" ;;
+      gemini-refused*)   printf 'Gemini отказал в доступе (код 1060)' ;;
+      gemini-captcha*)   printf 'Google отправил браузер на капчу (/sorry), проверка Gemini' ;;
+      gemini-denied*)    printf 'за капчей Google Search помещает выход в запрещённую страну' ;;
+      youtube-captcha*)  printf 'YouTube отправил браузер на капчу (/sorry)' ;;
+      *)                 printf 'см. журнал: vps-psiphon watchdog' ;;
+    esac
+  fi
+  if [[ "$1" == *'; also '* ]]; then
+    printf '; также: '
+    tg_reason_ru "${1#*; also }"
+  fi
+}
+
+# A switched-on impersonation without its build is a broken install. The installer never
+# leaves one, so nothing here works around it: the watchdog stops, judges and rotates
+# nothing, and its unit fails until the installer is run again.
+if [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ] || [ "${IMPERSONATE_GEMINI:-0}" = 1 ]; then
+  ci=/opt/@P@/curl-impersonate
+  acc=""
+  for f in "$ci"/curl_chrome*; do [ -e "$f" ] && { acc="${f##*/}"; break; }; done
+  if [ ! -x "$ci/curl-impersonate" ] || [ -z "$acc" ]; then
+    log "ERROR: impersonation is on, but no curl-impersonate build is in $ci — the watchdog does nothing until the installer is run again"
+    echo "ERROR: no curl-impersonate build in $ci — re-run the installer" >&2
+    exit 1
+  fi
+fi
+
+# Every tunnel the client brings up, with its protocol: after a rotation, after the
+# client's own reconnect inside a running container, after any restart. The client
+# stores the parameters of each tunnel that connected, one record per server, with the
+# time it connected and its protocol; the record outlives the container. Each tunnel is
+# logged once. The first run after an install starts from the container's own start.
+SEEN=/var/lib/@P@-watchdog.seen
+DB="${CONF_DIR:-/opt/@P@/config}/ca.psiphon.PsiphonTunnel.tunnel-core/datastore/psiphon.boltdb"
+log_tunnels() {
+  local last="" max ts proto ns
+  [ -r "$SEEN" ] && last="$(cat "$SEEN" 2>/dev/null)"
+  if ! [[ "$last" =~ ^[0-9]+$ ]]; then
+    last="$(date -d "$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-@P@}" 2>/dev/null)" +%s%N 2>/dev/null)"
+    [[ "$last" =~ ^[0-9]+$ ]] || return 0
+    last=$(( last - 60000000000 ))
+  fi
+  [ -r "$DB" ] || return 0
+  max="$last"
+  # Times carry nanoseconds of varying length, so they are compared as numbers.
+  while read -r ns proto ts; do
+    [ "$ns" -gt "$last" ] || continue
+    log "tunnel up: $proto (connected at $ts)"
+    [ "$ns" -gt "$max" ] && max="$ns"
+  done < <(grep -aoE '"LastUsedTimestamp":"[^"]+"[^{}]{0,600}"TunnelProtocol":"[A-Z0-9-]+"' "$DB" 2>/dev/null \
+             | sed -E 's/"LastUsedTimestamp":"([^"]+)".*"TunnelProtocol":"([^"]+)"/\1 \2/' | sort -u \
+             | while read -r ts proto; do
+                 printf '%s %s %s\n' "$(date -d "$ts" +%s%N 2>/dev/null || echo 0)" "$proto" "$ts"
+               done | sort -n)
+  printf '%s\n' "$max" > "$SEEN"
+}
+
+fails=0; tunnel=""
+gem_streak=0; gem_stale_seen=0
+# shellcheck source=/dev/null
+[ -r "$STATE" ] && . "$STATE"
+# The state file is sourced: hold each value to the form this script writes, or start over.
+[[ "${fails:-0}" =~ ^[0-9]{1,6}$ ]] || fails=0
+[[ "${gem_streak:-0}" =~ ^[0-9]{1,6}$ ]] || gem_streak=0
+case "${gem_stale_seen:-0}" in 0|1) ;; *) gem_stale_seen=0 ;; esac
+# A check that settles nothing for three hours is itself a fault: upstream's check once
+# stopped working for days when Gemini changed the frame of its refusal, every refusal
+# read as "inconclusive", and nothing rotated. One alert per run of them.
+[[ "${GEMINI_STALE_CHECKS:-}" =~ ^[0-9]{1,4}$ ]] && [ "$((10#${GEMINI_STALE_CHECKS}))" -ge 1 ] \
+  && GEMINI_STALE_CHECKS=$((10#${GEMINI_STALE_CHECKS})) || GEMINI_STALE_CHECKS=18
+log_tunnels
+
+# The tunnel this check is about. A restart during the check — the installer, `rotate`,
+# `region` — leaves readings that belong to neither tunnel, and a decisive failure among
+# them would rotate the fresh one for nothing, so such a check is not judged.
+started="$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-@P@}" 2>/dev/null)"
+# Failures belong to the tunnel they were counted on. Whatever restarted it — this
+# watchdog's own rotation, the installer, `rotate`, `region`, systemctl — the fresh tunnel
+# starts from zero instead of inheriting a slow reading that was never its own.
+[ "$tunnel" = "$started" ] || fails=0
+
+alive=0; t204=""
+# Retry once, so a check racing a (re)start does not log a failure that never was.
+for attempt in 1 2; do
+  r204="$(curl -s -o /dev/null --max-time 20 "${S[@]}" -w '%{http_code} %{time_total}' \
+          https://www.gstatic.com/generate_204 2>/dev/null || true)"
+  [ "${r204%% *}" = "204" ] && { alive=1; t204="${r204##* }"; break; }
+  [ "$attempt" = 1 ] && sleep 15
+done
+
+reason=""; gl=""; sr=""; kbps=""; bulk=""; tn=""; pooltag=""
+if [ "$alive" = 0 ]; then
+  reason="socks-dead"
+else
+  # One fetch serves the country verdict and the throughput.
+  ytf="$(mktemp)"
+  probe="$(LC_ALL=C curl -s --max-time 25 "${S[@]}" -H 'Accept-Language: en-US' \
+           -o "$ytf" -w '%{speed_download} %{http_code}' https://www.youtube.com/ 2>/dev/null || echo '0 000')"
+  spd="${probe%% *}"; ytcode="${probe##* }"
+  gl="$(grep -oE '"GL":"[A-Z]{2}"' "$ytf" 2>/dev/null | head -1 | cut -d'"' -f4)"
+  got="$(stat -c %s "$ytf" 2>/dev/null || echo 0)"
+  rm -f "$ytf"
+  kbps=$(( ${spd%%.*} / 1024 ))
+  # The server's own country, as Psiphon announced it for the current tunnel.
+  sr="$(docker logs "${NAME:-@P@}" 2>&1 | grep -oE '"serverRegion":"[A-Z]{2}"' | tail -1 | cut -d'"' -f4)"
+  # With a pool, how many of its tunnels are up: the client announces the count.
+  if [ "${TUNNEL_POOL_SIZE:-1}" -gt 1 ]; then
+    tn="$(docker logs "${NAME:-@P@}" 2>&1 | grep -oE '"count":[0-9]+\},"noticeType":"Tunnels"' \
+          | tail -1 | grep -oE '[0-9]+' | head -1)"
+    pooltag=", tunnels ${tn:-?}/${TUNNEL_POOL_SIZE}"
+  fi
+  if [ -n "$gl" ]; then
+    case " ${DENY_REGIONS:-} " in
+      *" $gl "*) reason="denied-country (Google sees $gl — sanctioned or Google-blocked)" ;;
+    esac
+    # Either side unread is not a mismatch: judging on a missing value rotates for nothing.
+    if [ -z "$reason" ] && [ -n "$sr" ] && [ "$gl" != "$sr" ]; then
+      reason="country-mismatch (Google sees $gl, the server is in $sr)"
+    fi
+  fi
+  if [ -z "$reason" ] && [ "$ytcode" = "000" ]; then
+    reason="stalled-tunnel (no HTTP response in 25s while SOCKS answered)"
+  fi
+  # The rate the floor judges: part of a large download, counted from its first byte.
+  # A busy tunnel queues — every first byte may wait seconds — while a download already
+  # flowing still runs fast; the page, smaller than one connection's window, arrives in
+  # a round trip or two and would read that wait as slowness. If the download itself is
+  # unavailable, the page is judged, so an outage on Google's side cannot rotate forever.
+  if [ -z "$reason" ] && [ "${BULK_TEST_MB:-0}" -gt 0 ]; then
+    read -r bcode bgot bfirst btotal <<<"$(curl -s -o /dev/null --max-time 25 "${S[@]}" \
+      -r "0-$(( BULK_TEST_MB * 1048576 - 1 ))" \
+      -w '%{http_code} %{size_download} %{time_starttransfer} %{time_total}' \
+      https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb 2>/dev/null)"
+    case "${bcode:-000}" in
+      200|206)
+        bkbps="$(awk -v s="${bgot:-0}" -v f="${bfirst:-0}" -v t="${btotal:-0}" \
+                 'BEGIN { d = t - f; print ((d > 0 && s > 0) ? int(s / d / 1024) : 0) }')"
+        bulk="download $(( ${bgot:-0} / 1024 )) KB at ${bkbps} KB/s after the first byte (${bfirst}s), page ${kbps} KB/s"
+        kbps="$bkbps" ;;
+      *) bulk="download unavailable (HTTP ${bcode:-000}), the page judged" ;;
+    esac
+  fi
+  # A partial download still counts once it carries enough bytes for a rate to mean
+  # anything — a truncated fetch is itself a symptom.
+  if [ -z "$reason" ] && [ "${MIN_THROUGHPUT_KBPS:-0}" -gt 0 ] && [ "$got" -ge 50000 ]; then
+    if [ "$kbps" -lt "${MIN_THROUGHPUT_KBPS}" ]; then
+      reason="slow-tunnel (${kbps} KB/s < ${MIN_THROUGHPUT_KBPS} KB/s floor)"
+    fi
+  fi
+fi
+
+# Only a slow reading can be a passing dip, so only it waits for a second one in a row.
+# A dead or stalled tunnel and a country failure rotate at once: in four nodes' logs the next
+# check found Google's verdict unchanged 173 times out of 173 and a dead or stalled
+# tunnel still failing 98 times out of 113 — carrying nothing meanwhile — while a slow
+# one had recovered 387 times out of 755.
+decisive=0
+case "$reason" in
+  socks-dead*|stalled-tunnel*|denied-country*|country-mismatch*) decisive=1 ;;
+esac
+
+# The services the exit is for (PROBE_URLS): a tunnel can be alive, fast and in an
+# accepted country and still be useless — Google refuses single Psiphon exits per
+# service. Only a refusal is judged: a 403 or 451 is the target turning this address
+# away, which a new exit fixes; a timeout, a 5xx or a redirect says nothing about the
+# exit, and a dead tunnel is caught above. --max-filesize ends a healthy fetch after
+# 64 KB — curl exits 63 with the status already known — so a check does not pull a whole
+# app shell through the tunnel. Read into an array, not word-split, so a '?' in a URL is
+# never taken for a glob.
+refused=""
+if [ "$alive" = 1 ]; then
+  read -r -a probe_urls <<< "${PROBE_URLS:-}"
+  for u in "${probe_urls[@]}"; do
+    pc="$(curl -s -o /dev/null --max-time 20 --max-filesize 65536 "${S[@]}" \
+          -H 'Accept-Language: en-US' -w '%{http_code}' "$u" 2>/dev/null)"
+    case "$pc" in
+      403|451) h="${u#*://}"; refused="${refused:+$refused, }${h%%/*} $pc" ;;
+    esac
+  done
+  if [ -n "$refused" ]; then
+    decisive=1
+    reason="${reason:+$reason; also }refused-by-target ($refused through this exit)"
+  fi
+fi
+
+# YouTube's captcha, with IMPERSONATE_YOUTUBE=1, is asked at every check, before Gemini.
+# A tunnel already failing decisively is rotated anyway, so it is not asked.
+if [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ] && [ "$alive" = 1 ] && [ "$decisive" = 0 ]; then
+  yt="$(/usr/local/sbin/@P@-youtube-check)"; yrc=$?
+  log "youtube: $yt"
+  if [ "$yrc" = 3 ]; then
+    decisive=1
+    reason="youtube-captcha (a browser opening a YouTube video on this exit is sent to /sorry — decisive)${reason:+; also $reason}"
+  fi
+fi
+
+# Gemini is asked at every check: its answer about an exit can change while the tunnel
+# lasts. A tunnel already failing decisively is rotated anyway, so it is not asked.
+if [ "$alive" = 1 ] && [ "$decisive" = 0 ]; then
+  gem="$(/usr/local/sbin/@P@-gemini-check)"; grc=$?
+  log "gemini: $gem"
+  # 2 is "settled nothing": the answer was neither a reply nor a refusal. A long run of
+  # those means refusals are not being detected at all, not that the exit is fine.
+  if [ "$grc" = 2 ]; then
+    gem_streak=$(( gem_streak + 1 ))
+  else
+    gem_streak=0; gem_stale_seen=0
+  fi
+  if [ "$grc" = 1 ]; then
+    decisive=1
+    reason="gemini-refused (error 1060 — one refusal is decisive)${reason:+; also $reason}"
+  elif [ "$grc" = 3 ]; then
+    decisive=1
+    reason="gemini-captcha (a browser opening Gemini on this exit is sent to /sorry — decisive)${reason:+; also $reason}"
+  elif [ "$grc" = 4 ]; then
+    decisive=1
+    reason="gemini-denied (its message is sent to /sorry and Google Search places the exit in a denied country — decisive)${reason:+; also $reason}"
+  fi
+fi
+
+if [ "$started" != "$(docker inspect -f '{{.State.StartedAt}}' "${NAME:-@P@}" 2>/dev/null)" ]; then
+  printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
+    "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$STATE"
+  log "check not judged: the tunnel restarted during it${reason:+ (it read: $reason)}"
+  exit 0
+fi
+
+if [ "${gem_streak:-0}" -ge "${GEMINI_STALE_CHECKS}" ] && [ "$gem_stale_seen" = 0 ]; then
+  gem_stale_seen=1
+  log "gemini: settled nothing for $gem_streak checks in a row (last: $gem) — refusals are not being detected"
+  notify "the Gemini check has settled nothing for $gem_streak checks in a row (last: $gem). Refusals are not being detected: Google may have changed its answer, or Gemini fails for this host. Compare: @P@ gemini --direct" \
+         "Проверка Gemini $gem_streak раз подряд ничего не решила (последний ответ: $gem). Отказы могут не распознаваться: возможно, Google изменил ответ либо Gemini недоступен для этой ноды. Для сравнения: @P@ gemini --direct"
+fi
+
+if [ -z "$reason" ]; then
+  [ "$fails" -gt 0 ] && log "recovered (exit $(curl -s --max-time 15 "${S[@]}" https://api.ipify.org 2>/dev/null), country ${gl:-?})"
+  fails=0
+else
+  fails=$(( fails + 1 ))
+fi
+[ -n "$reason" ] && log "check failed ($reason), $fails in a row"
+[ -n "$kbps" ] && log "throughput ${kbps} KB/s (country ${gl:-?}, server ${sr:-?}${pooltag})${bulk:+; $bulk}${t204:+; generate_204 in ${t204}s}"
+
+if [ "$fails" -ge "${FAIL_THRESHOLD:-2}" ] || [ "$decisive" = 1 ]; then
+  old="$(curl -s --max-time 15 "${S[@]}" https://api.ipify.org 2>/dev/null || echo '?')"
+  log "rotating away from exit $old"
+  moved="$(/usr/local/sbin/@P@-advance-region 2>/dev/null)"
+  [ -n "$moved" ] && log "region $moved"
+  # The client keeps the servers it knows in its config directory, and a plain restart
+  # kept bringing it back to the same server in the country: rotations through a pool of
+  # four countries kept landing on the same four exits — in one journal, 13 rotations
+  # into one country over two days all came back to one server — and a pool with no good
+  # exit among them never left it. Emptied, the directory is seeded again by the
+  # launcher, and the client draws a server afresh.
+  systemctl stop @P@.service
+  c="${CONF_DIR:-/opt/@P@/config}"
+  rm -rf "${c:?}"/*; mkdir -p "$c"; chown -R 1000:1000 "$c"
+  systemctl start @P@.service
+  sleep 45
+  new="$(curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || echo '?')"
+  log "rotated: $old -> $new"
+  log_tunnels
+  # One alert per rotation, carrying the reason that caused it: an alert that only says
+  # "rotated" is not worth sending, and the log already has the detail. A rotation that
+  # did not bring the tunnel back is the case worth waking up for.
+  if [ -z "$new" ] || [ "$new" = "?" ]; then
+    notify "rotated away from $old (${reason:-?}) — and the new tunnel does not answer yet" \
+           "ротация с $old (${reason:-?}) — новый туннель пока не отвечает"
+  elif [ "${TG_ALERTS:-all}" != "failures" ]; then
+    notify "rotated $old -> $new${moved:+, region $moved} (${reason:-?})" \
+           "ротация $old -> $new${moved:+, регион $moved} ($(tg_reason_ru "${reason:-?}"))"
+  fi
+fi
+
+# node_exporter textfile collector. Written to a temporary file in the same directory
+# and renamed, so a scrape never reads half a file.
+if [ -n "${METRICS_DIR:-}" ] && [ -d "$METRICS_DIR" ]; then
+  # A metric name takes letters, digits and underscores: the instance prefix is
+  # sanitised, so instance 2 writes vps_psiphon_2_* beside instance 1's vps_psiphon_*.
+  MP="$(printf '%s' '@P@' | tr '-' '_')"
+  mf="$(mktemp "$METRICS_DIR/.@P@.prom.XXXXXX" 2>/dev/null)" && {
+    {
+      echo "# HELP ${MP}_up 1 if the SOCKS5 liveness probe succeeded on the last check."
+      echo "# TYPE ${MP}_up gauge"
+      echo "${MP}_up $alive"
+      echo "# HELP ${MP}_check_ok 1 if the last check found nothing to rotate for."
+      echo "# TYPE ${MP}_check_ok gauge"
+      echo "${MP}_check_ok $([ -z "$reason" ] && echo 1 || echo 0)"
+      if [ -n "$kbps" ]; then
+        echo "# HELP ${MP}_throughput_kbps Rate of the watchdog YouTube fetch, KB/s."
+        echo "# TYPE ${MP}_throughput_kbps gauge"
+        echo "${MP}_throughput_kbps $kbps"
+      fi
+      echo "# HELP ${MP}_failures Failed checks in a row; a decisive one rotates at once."
+      echo "# TYPE ${MP}_failures gauge"
+      echo "${MP}_failures $fails"
+      echo "# HELP ${MP}_target_refused 1 if a PROBE_URLS target refused this exit (403/451)."
+      echo "# TYPE ${MP}_target_refused gauge"
+      echo "${MP}_target_refused $([ -n "$refused" ] && echo 1 || echo 0)"
+      if [ -n "${grc:-}" ]; then
+        echo "# HELP ${MP}_gemini_result Last Gemini check: 0 ok, 1 refused (1060), 2 inconclusive, 3 captcha, 4 denied."
+        echo "# TYPE ${MP}_gemini_result gauge"
+        echo "${MP}_gemini_result $grc"
+      fi
+      if [ -n "$gl" ]; then
+        echo "# HELP ${MP}_country_info Google's country verdict about this exit."
+        echo "# TYPE ${MP}_country_info gauge"
+        echo "${MP}_country_info{gl=\"$gl\"} 1"
+      fi
+      echo "# HELP ${MP}_last_check_timestamp_seconds Time of the last watchdog check."
+      echo "# TYPE ${MP}_last_check_timestamp_seconds gauge"
+      echo "${MP}_last_check_timestamp_seconds $(date +%s)"
+    } > "$mf" && chmod 644 "$mf" && mv -f "$mf" "$METRICS_DIR/@P@.prom" || rm -f "$mf"
+  }
+fi
+
+# Recorded against the tunnel this check judged: after a rotation it is the old one, so
+# the next check finds a different tunnel and starts from zero.
+printf "fails=%s\ntunnel=%s\ngem_streak=%s\ngem_stale_seen=%s\n" \
+  "$fails" "$started" "$gem_streak" "$gem_stale_seen" > "$STATE"
+WD
+chmod 755 "/usr/local/sbin/$P-watchdog"
+touch "/var/log/$P-watchdog.log"
+
 # ---- management CLI ---------------------------------------------------------
-cat > /usr/local/sbin/vps-psiphon <<'CLI'
+put "/usr/local/sbin/$P" <<'CLI'
 #!/usr/bin/env bash
 set -uo pipefail
-# Sourced defensively: once the env file is gone — a half-finished uninstall, a
-# hand-deleted file — `set -u` would abort on the first unset variable and leave the
-# CLI unable to clean up after itself.
-[ -r /etc/default/vps-psiphon ] && . /etc/default/vps-psiphon
-# Filled in by the installer with the image it deployed, so an uninstall that has
-# lost the env file still removes that image and not an unrelated :latest.
-IMAGE="${IMAGE:-@@IMAGE@@}"
-NAME="${NAME:-vps-psiphon}"
+# Sourced defensively, so a half-finished uninstall can still be finished.
+[ -r /etc/default/@P@ ] && . /etc/default/@P@
+IMAGE="${IMAGE:-swarupsengupta2007/psiphon:latest}"
+NAME="${NAME:-@P@}"
 SOCKS_PORT="${SOCKS_PORT:-1080}"
 HTTP_PORT="${HTTP_PORT:-8080}"
 PUBLISH_HTTP="${PUBLISH_HTTP:-1}"
-CONF_DIR="${CONF_DIR:-/opt/vps-psiphon/config}"
-# Env files written before --bind existed carry no BIND line at all.
+CONF_DIR="${CONF_DIR:-/opt/@P@/config}"
 BIND="${BIND:-127.0.0.1}"
+TUN_DEV="${TUN_DEV:-@P@}"
+TUN_ADDR="${TUN_ADDR:-10.9.1.2}"
+TUN_TABLE="${TUN_TABLE:-}"
+# The tags `routing` prints: the same ones the installer gives the outbounds.
+TUN_TAG="${TUN_TAG:-psiphon-tun}"
+OUT_TAG="${OUT_TAG:-psiphon-out}"
 S=(--socks5-hostname "${BIND}:${SOCKS_PORT}")
 
-# Same rule the watchdog applies, so status never disagrees with the thing that
-# actually rotates.
-accepted_regions() {
-  acc="${ACCEPT_REGIONS:-}"
-  if [ -z "$acc" ]; then
-    if [ -n "${REGION_POOL:-}${EGRESS_REGION:-}" ]; then
-      for r in ${REGION_POOL:-} ${EGRESS_REGION:-} US; do
-        case " $acc " in *" $r "*) ;; *) acc="${acc:+$acc }$r" ;; esac
-      done
-    else
-      acc="${OK_REGIONS:-}"
-    fi
-  fi
-  printf '%s' "$acc"
+# Same sender as the watchdog's, and the same rule: the token goes through curl's config
+# on stdin, never argv. Direct, not through the tunnel.
+notify() {
+  [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] || return 0
+  local text="$1"
+  [ "${TG_LANG:-en}" != ru ] || text="$2"
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
+    | curl -s -o /dev/null --max-time 10 -K - \
+        --data-urlencode "chat_id=${TG_CHAT}" \
+        ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
+        --data-urlencode "text=vps-psiphon @ $(hostname): $text" >/dev/null 2>&1 || true
 }
 
-# cc_list and the img_* helpers: the installer's own definitions, put here at
-# install time (see SHARED_FUNCS in psiphon_install.sh) — one copy, not two.
-@@SHARED_FUNCS@@
+# The installer's own image helpers, repeated here because each generated script stands
+# alone: repo:tag@sha256:… keeps the digest that runs and the tag that updates follow.
+img_repo()   { local r="${1%@*}"; case "${r##*/}" in *:*) r="${r%:*}" ;; esac; printf '%s' "$r"; }
+img_tag()    { local r="${1%@*}"; case "${r##*/}" in *:*) printf '%s' "${r##*:}" ;; *) printf latest ;; esac; }
+img_tagged() { local r="${1%@*}"; case "${r##*/}" in *:*) return 0 ;; esac; return 1; }
+img_digest() { case "$1" in *@*) printf '%s' "${1#*@}" ;; esac; }
+img_canon()  {
+  local d; d="$(img_digest "$1")"
+  if [ -n "$d" ]; then printf '%s@%s' "$(img_repo "$1")" "$d"; else printf '%s' "$1"; fi
+}
 
 # Removes a pinned image: its digest, and its tag while that tag still names this very
-# image. update-image pulls by tag, which leaves the tag on the build, so removing the
-# digest alone would only untag it and keep it on disk; a tag that has since moved to
-# another build belongs to that build and is left alone. Docker refuses either while
-# something still uses the image, which is fine.
+# image. A pull by tag leaves the tag on the build, so removing the digest alone would
+# only untag it and keep it on disk; a tag that has since moved to another build belongs
+# to that build and is left alone. Docker refuses either while something still uses the
+# image, which is fine.
 rm_image() {
   local c t cid
   c="$(img_canon "$1")"; t="$(img_repo "$1"):$(img_tag "$1")"
@@ -2015,138 +1766,95 @@ rm_image() {
   docker image rm "$c" >/dev/null 2>&1
 }
 
-# The lock shared with the watchdog and the installer. Commands that restart the tunnel
-# or rewrite the env file wait for whichever holds it — a check can take a few minutes
-# when it rotates, a reinstall longer — and a watchdog check that starts meanwhile
-# skips itself.
+# The lock shared with the watchdog and the installer: a command that restarts the
+# tunnel or rewrites the env file waits for whichever holds it, and a watchdog check
+# that starts meanwhile skips itself.
 take_lock() {
-  exec 9>/run/vps-psiphon.lock
-  flock -w 600 9 || { echo "another vps-psiphon operation (installer, watchdog check or command) has held the lock for 10 minutes — try again" >&2; exit 1; }
+  exec 9>/run/@P@.lock
+  flock -w 600 9 || { echo "another @P@ operation has held the lock for 10 minutes — try again" >&2; exit 1; }
 }
 
-# Same sender as the watchdog's: direct, token kept out of argv.
-notify() {
-  [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ] || return 1
-  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
-    | curl -s -o /dev/null -w '%{http_code}' --max-time 10 -K - \
-        --data-urlencode "chat_id=${TG_CHAT}" \
-        ${TG_THREAD:+--data-urlencode "message_thread_id=${TG_THREAD}"} \
-        --data-urlencode "text=vps-psiphon @ $(hostname): $*" 2>/dev/null
+# Starts the client on an empty config directory. The client keeps the servers it knows
+# there, and a plain restart kept bringing it back to the same server in the country;
+# emptied, the directory is seeded again by the launcher from /etc/default/@P@ — the
+# new region too.
+fresh_start() {
+  systemctl stop @P@.service
+  rm -rf "${CONF_DIR:?}"/*; mkdir -p "$CONF_DIR"; chown -R 1000:1000 "$CONF_DIR"
+  systemctl start @P@.service
 }
 
 status() {
-  local v
-  v="$(docker ps --filter "name=^${NAME}$" --format '{{.Status}}' 2>/dev/null)"
-  echo "container : ${v:-DOWN}"
-  echo "service   : $(systemctl is-active vps-psiphon.service) / $(systemctl is-enabled vps-psiphon.service 2>/dev/null)"
-  echo "watchdog  : $(systemctl is-active vps-psiphon-watchdog.timer) / $(systemctl is-enabled vps-psiphon-watchdog.timer 2>/dev/null)"
+  echo "container : $(docker ps --filter "name=^${NAME}$" --format '{{.Status}}' || echo 'DOWN')"
+  echo "service   : $(systemctl is-active @P@.service) / $(systemctl is-enabled @P@.service 2>/dev/null)"
+  echo "watchdog  : $(systemctl is-active @P@-watchdog.timer) / $(systemctl is-enabled @P@-watchdog.timer 2>/dev/null)"
   echo "socks     : ${BIND}:${SOCKS_PORT}   (region requested: ${EGRESS_REGION:-auto})"
   [ -n "${REGION_POOL:-}" ] && echo "pool      : ${REGION_POOL}   (each rotation advances one step)"
   [ -n "${DENY_REGIONS:-}" ] && echo "deny      : ${DENY_REGIONS}   (rejected in every mode, checked first)"
-  acc="$(accepted_regions)"
-  [ -n "$acc" ] && echo "accept    : ${acc}   (verdicts tolerated — the pool is only what we ask for)"
   if [ "$PUBLISH_HTTP" = 1 ]; then
     echo "http      : ${BIND}:${HTTP_PORT}   (unused by xray; handy for curl -x)"
   else
-    echo "http      : not published"
+    echo "http      : off"
   fi
-  # A pipeline's fallback never fires here — tail succeeds on empty input, and
-  # grep -c prints its own 0 before failing — so the defaults are applied to the value.
-  v="$(docker logs "$NAME" 2>&1 | grep -o '"serverRegion":"[A-Z]*"' | tail -1)"
-  echo "server    : ${v:-?}"
-  v="$(docker logs "$NAME" 2>&1 | grep -c '"noticeType":"Tunnels"')"
-  echo "tunnels   : ${v:-0}"
-  v="$(docker logs "$NAME" 2>&1 | grep -o '"downstreamBytesPerSecond":[0-9]*' | tail -1)"
-  echo "limits    : ${v:-n/a}"
+  local sr gl tn
+  sr="$(docker logs "$NAME" 2>&1 | grep -oE '"serverRegion":"[A-Z]{2}"' | tail -1 | cut -d'"' -f4)"
+  echo "server    : ${sr:-?}   (the country Psiphon reports for this exit)"
+  tn="$(docker logs "$NAME" 2>&1 | grep -oE '"count":[0-9]+\},"noticeType":"Tunnels"' \
+        | tail -1 | grep -oE '[0-9]+' | head -1)"
+  echo "tunnels   : ${tn:-0} up, pool of ${TUNNEL_POOL_SIZE:-1}   (the client's last count)"
+  echo -n "limits    : "; docker logs "$NAME" 2>&1 | grep -o '"downstreamBytesPerSecond":[0-9]*' | tail -1 || echo 'n/a'
   echo -n "exit IP   : "; curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || echo 'UNREACHABLE'; echo
-  local gl; gl="$(curl -s --max-time 25 "${S[@]}" -H 'Accept-Language: en-US' https://www.youtube.com/ 2>/dev/null \
-                  | grep -oE '"GL":"[A-Z]{2}"' | head -1 | cut -d'"' -f4)"
-  # Deny first and in every mode, exactly as the watchdog does — with no pinned
-  # region and no OK_REGIONS it is the only check that would catch an RU exit.
-  denied=0; ok=1
-  if [ -n "$gl" ]; then
-    case " ${DENY_REGIONS:-} " in *" $gl "*) denied=1 ;; esac
+  gl="$(curl -s --max-time 25 "${S[@]}" -H 'Accept-Language: en-US' https://www.youtube.com/ 2>/dev/null \
+        | grep -oE '"GL":"[A-Z]{2}"' | head -1 | cut -d'"' -f4)"
+  # The same judgement the watchdog makes, so the two never disagree.
+  case " ${DENY_REGIONS:-} " in *" ${gl:-none} "*) gl_verdict="DENIED — the watchdog will rotate" ;; *) gl_verdict="" ;; esac
+  if [ -z "$gl_verdict" ] && [ -n "$gl" ] && [ -n "$sr" ] && [ "$gl" != "$sr" ]; then
+    gl_verdict="does NOT match the server's $sr — the watchdog will rotate"
   fi
-  if [ "$denied" = 0 ] && [ -n "$gl" ] && [ -n "$acc" ] && [ "$acc" != any ]; then
-    case " $acc " in *" $gl "*) ;; *) ok=0 ;; esac
+  # Not folded into a default expansion: an apostrophe inside it opens a quote.
+  [ -n "$gl_verdict" ] || gl_verdict="Google's own verdict about this exit"
+  echo "country   : ${gl:-?}   ($gl_verdict)"
+  local w=""
+  [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ] && w="YouTube"
+  [ "${IMPERSONATE_GEMINI:-0}" = 1 ] && w="${w:+$w and }Gemini"
+  if [ -n "$w" ]; then
+    echo "captcha   : watched on $w — pages go as a browser's (curl-impersonate $(cat /opt/@P@/curl-impersonate/VERSION 2>/dev/null || echo 'MISSING'))"
   fi
-  if [ "$denied" = 1 ]; then
-    echo "country   : ${gl} — DENIED (sanctioned or Google-blocked); the watchdog will rotate"
-  elif [ "$ok" = 0 ]; then
-    echo "country   : ${gl} — NOT ACCEPTED (accepted: ${acc}); the watchdog will rotate"
-  elif [ -n "${EGRESS_REGION:-}" ] && [ -n "$gl" ] && [ "$gl" != "$EGRESS_REGION" ]; then
-    echo "country   : ${gl}   (asked ${EGRESS_REGION} — accepted; Google rewrites exits, and that alone is not a fault)"
-  else
-    echo "country   : ${gl:-?}   (Google's own verdict about this exit)"
+  # Their exit status is a verdict, not a failure of status: the installer runs status
+  # under set -e, and an inconclusive check (2) ended it before the outbounds.
+  if [ "${IMPERSONATE_YOUTUBE:-0}" = 1 ]; then
+    echo -n "youtube   : "; /usr/local/sbin/@P@-youtube-check || true
   fi
-  local rd; rd="$(curl -s -o /dev/null --max-time 25 "${S[@]}" -w '%{redirect_url}' 'https://www.google.com/search?q=status' 2>/dev/null)"
-  case "$rd" in */sorry/*) echo "captcha   : yes (informational — no rotation, a human solves it)" ;;
-                        *) echo "captcha   : no" ;; esac
-  # Fetched exactly as the watchdog fetches them, and judged by the same rule.
-  local -a probe_urls; local u h pc
-  read -r -a probe_urls <<< "${PROBE_URLS:-}"
-  for u in "${probe_urls[@]}"; do
-    h="${u#*://}"; h="${h%%/*}"
-    pc="$(curl -s -o /dev/null --max-time 20 --max-filesize 65536 "${S[@]}" \
+  # The same URLs the watchdog fetches through this exit, so status never disagrees with
+  # what the watchdog will judge: a 403 or 451 is a refusal and rotates at once.
+  local -a tu; local u tc
+  read -r -a tu <<< "${PROBE_URLS:-}"
+  for u in "${tu[@]}"; do
+    tc="$(curl -s -o /dev/null --max-time 20 --max-filesize 65536 "${S[@]}" \
           -H 'Accept-Language: en-US' -w '%{http_code}' "$u" 2>/dev/null)"
-    case "$pc" in
-      403|451) echo "target    : $h $pc — REFUSED through this exit; the watchdog will rotate" ;;
-      [23][0-9][0-9]) echo "target    : $h $pc ok" ;;
-      *) echo "target    : $h ${pc:-000}   (not judged — only 403/451 rotate)" ;;
+    case "${tc:-000}" in
+      403|451) echo "target    : ${u#*://} -> $tc   (refused — the watchdog rotates)" ;;
+      *)       echo "target    : ${u#*://} -> ${tc:-000}" ;;
     esac
   done
-  # The watchdog's last reading, not a fresh one: asking Gemini takes up to two minutes.
-  # `vps-psiphon gemini` asks now.
-  if [ "${GEMINI_CHECK:-1}" = 1 ]; then
-    v="$(grep ' gemini: ' /var/log/vps-psiphon-watchdog.log 2>/dev/null | tail -1)"
-    if [ -n "$v" ]; then echo "gemini    : ${v#* gemini: }   (watchdog, ${v%% *})"
-    else echo "gemini    : not asked yet — the watchdog asks at every check; now: vps-psiphon gemini"; fi
-  else
-    echo "gemini    : not asked (--no-gemini-check)"
-  fi
-  if [ "${IMPERSONATE:-0}" = 1 ]; then
-    if [ -x /opt/vps-psiphon/curl-impersonate/curl-impersonate ]; then
-      echo "browsers  : captcha watched — Gemini's page is fetched as Chrome (curl-impersonate $(cat /opt/vps-psiphon/curl-impersonate/VERSION 2>/dev/null || echo '?'))"
-    else
-      echo "browsers  : captcha NOT watched — IMPERSONATE=1 but curl-impersonate is missing; re-run the installer"
-    fi
-  fi
-  # What the launcher made of the last start; "unedited" is the one to act on.
-  v="$(awk '{print $2}' /var/lib/vps-psiphon-run.state 2>/dev/null)"
-  case "$v" in
-    no-inproxy)      echo "protocols : in-proxy excluded (tactics off)" ;;
-    pending)         echo "protocols : in-proxy NOT excluded on this tunnel — the launcher could not seed psiphon.config from the image (journalctl -u vps-psiphon); every fresh start repeats it" ;;
-    unedited)        echo "protocols : in-proxy NOT excluded — psiphon.config is not in the shape the launcher edits (journalctl -u vps-psiphon)" ;;
-    overridden)      echo "protocols : in-proxy NOT excluded — psiphon.config sets \"DisableTactics\": false by hand" ;;
-    psiphon-default) echo "protocols : Psiphon's own choice (--inproxy)" ;;
-  esac
-  v="$(grep ' tunnel up: ' /var/log/vps-psiphon-watchdog.log 2>/dev/null | tail -1)"
-  [ -n "$v" ] && echo "last tunnel: ${v#* tunnel up: }"
-  echo -n "traffic   : "; docker exec "$NAME" cat /proc/net/dev 2>/dev/null | awk '/eth0/{printf "rx %.2f GB / tx %.2f GB\n", $2/1e9, $10/1e9}' || echo 'n/a'
+  echo -n "gemini    : "; /usr/local/sbin/@P@-gemini-check || true
 }
 
 case "${1:-status}" in
   status) status ;;
   rotate)
-    take_lock
     echo "rotating (fresh tunnel, new exit)…"
-    moved="$(/usr/local/sbin/vps-psiphon-advance-region 2>/dev/null)"
+    moved="$(/usr/local/sbin/@P@-advance-region 2>/dev/null)"
     [ -n "$moved" ] && echo "region    : $moved"
     fresh_start; sleep 45
-    # advance-region rewrote the env file; without re-reading it, status would judge
-    # the new exit against the region we just left.
-    [ -r /etc/default/vps-psiphon ] && . /etc/default/vps-psiphon
+    # advance-region rewrote the env file; re-read it so status shows the new region.
+    [ -r /etc/default/@P@ ] && . /etc/default/@P@
     status ;;
   pool)
-    # An empty string is valid here — it clears the pool — so this tests for a
-    # MISSING argument, not an empty one.
-    [ $# -ge 2 ] || { echo "usage: vps-psiphon pool '<CC CC …>'   (empty string clears it)"; exit 1; }
-    np="$(cc_list "$2")" || { echo "pool: '$2' is not a list of two-letter country codes" >&2; exit 1; }
-    take_lock
-    grep -q '^REGION_POOL=' /etc/default/vps-psiphon \
-      || { echo "pool: no REGION_POOL line in /etc/default/vps-psiphon — re-run the installer" >&2; exit 1; }
-    sed -i "s/^REGION_POOL=.*/REGION_POOL='$np'/" /etc/default/vps-psiphon
-    REGION_POOL="$np"
+    # An empty string is valid — it clears the pool — so test for a MISSING argument.
+    [ $# -ge 2 ] || { echo "usage: @P@ pool '<CC CC …>'   (empty string clears it)"; exit 1; }
+    np="$(printf '%s' "$2" | tr ',' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+    sed -i "s/^REGION_POOL=.*/REGION_POOL='$np'/" /etc/default/@P@
     if [ -n "$np" ]; then
       echo "pool      : $np"
       case " $np " in
@@ -2157,66 +1865,313 @@ case "${1:-status}" in
     else
       echo "pool cleared — rotations stay in ${EGRESS_REGION:-auto}"
     fi ;;
-  accept)
-    # An empty string is valid here too — it restores the computed default.
-    [ $# -ge 2 ] || { echo "usage: vps-psiphon accept '<CC CC …>|any'   (empty string restores the default)"; exit 1; }
-    case "$2" in
-      [Aa][Nn][Yy]) na=any ;;
-      *) na="$(cc_list "$2")" \
-           || { echo "accept: '$2' is neither 'any' nor a list of two-letter country codes" >&2; exit 1; } ;;
-    esac
-    take_lock
-    grep -q '^ACCEPT_REGIONS=' /etc/default/vps-psiphon \
-      || { echo "accept: no ACCEPT_REGIONS line in /etc/default/vps-psiphon — re-run the installer" >&2; exit 1; }
-    sed -i "s/^ACCEPT_REGIONS=.*/ACCEPT_REGIONS='$na'/" /etc/default/vps-psiphon
-    ACCEPT_REGIONS="$na"
-    if [ -n "$na" ]; then
-      echo "accept    : $na"
-      for d in ${DENY_REGIONS:-}; do
-        case " $na " in *" $d "*) echo "note      : $d is also denied — denied wins, it is checked first" ;; esac
-      done
-    else
-      echo "accept    : $(accepted_regions)   (back to the default: everything requested, plus US)"
-    fi ;;
   region)
-    [ -n "${2:-}" ] || { echo "usage: vps-psiphon region <CC|auto>"; exit 1; }
-    case "$2" in
-      [Aa][Uu][Tt][Oo]) r="" ;;
-      *) r="$(cc_list "$2")" && [ -n "$r" ] && [ "$r" = "${r%% *}" ] \
-           || { echo "region: '$2' is neither 'auto' nor one two-letter country code" >&2; exit 1; } ;;
-    esac
-    take_lock
-    sed -i "s/^EGRESS_REGION=.*/EGRESS_REGION=$r/" /etc/default/vps-psiphon
-    EGRESS_REGION="$r"   # the file was sourced at startup; keep status() honest
-    # A new country is a new draw of servers, as every rotation is.
+    [ -n "${2:-}" ] || { echo "usage: @P@ region <CC|auto>"; exit 1; }
+    r="$2"; [ "$r" = auto ] && r=""
+    sed -i "s/^EGRESS_REGION=.*/EGRESS_REGION=$r/" /etc/default/@P@
+    EGRESS_REGION="$r"
+    # Like a rotation, it starts the client on an empty config directory.
     fresh_start; sleep 45; status ;;
   speed)
     U="https://speed.cloudflare.com/__down?bytes=50000000"
     echo -n "single 50MB : "
     curl -s -o /dev/null --max-time 300 "${S[@]}" -w '%{speed_download}\n' "$U" | awk '{printf "%.1f Mbit/s\n", $1*8/1e6}'
     echo -n "4x parallel : "
-    # mktemp, not a fixed name: this runs as root, and a predictable path in /tmp is
-    # one anybody on the host can pre-plant as a symlink.
-    tf="$(mktemp)"; t0=$(date +%s.%N)
-    for _ in 1 2 3 4; do curl -s -o /dev/null --max-time 300 "${S[@]}" -w '%{size_download}\n' "$U" >> "$tf" & done
+    rm -f /tmp/@P@.speed; t0=$(date +%s.%N)
+    for _ in 1 2 3 4; do curl -s -o /dev/null --max-time 300 "${S[@]}" -w '%{size_download}\n' "$U" >> /tmp/@P@.speed & done
     wait; t1=$(date +%s.%N)
-    awk -v a="$t0" -v b="$t1" '{s+=$1} END{printf "%.1f Mbit/s aggregate\n", s*8/(b-a)/1e6}' "$tf"
-    rm -f "$tf" ;;
+    awk -v a="$t0" -v b="$t1" '{s+=$1} END{printf "%.1f Mbit/s aggregate\n", s*8/(b-a)/1e6}' /tmp/@P@.speed ;;
   logs)     docker logs --tail "${2:-50}" "$NAME" ;;
-  gemini)
-    # The watchdog's own check, asked now. --direct asks from this host's address, to
-    # tell a burned exit from a refusal that follows the whole host.
-    case "${2:-}" in ''|--direct) ;; *) echo "usage: vps-psiphon gemini [--direct]" >&2; exit 1 ;; esac
-    /usr/local/sbin/vps-psiphon-gemini-check ${2:+"$2"} ;;
+  watchdog) tail -n "${2:-30}" /var/log/@P@-watchdog.log ;;
   notify-test)
+    # Sent the same way the watchdog sends, so a token, chat id or topic that is wrong
+    # shows up here instead of at the first rotation. The Telegram API's answer is not
+    # surfaced: a wrong token answers 404 where a right one answers 200, and both look
+    # like silence from this side — check the chat.
     if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT:-}" ]; then
-      echo "Telegram alerts are off: set them with the installer's --tg-token and --tg-chat" >&2
+      echo "no Telegram configured: run the installer with --tg-token and --tg-chat"
       exit 1
     fi
-    code="$(notify "test message — alerts from this node reach this chat")"
-    if [ "$code" = 200 ]; then echo "sent"
-    else echo "not sent (HTTP ${code:-no answer}) — check the token, the chat id, and that the bot is in the chat" >&2; exit 1
-    fi ;;
+    notify "test alert from @P@ on $(hostname)" "тестовое сообщение от @P@ с $(hostname)"
+    echo "sent to chat ${TG_CHAT}${TG_THREAD:+ / topic $TG_THREAD} in ${TG_LANG:-en}; check the chat" ;;
+  verify)
+    rc=0
+    # Every listener on the port is judged, not the first one ss happens to print: a
+    # second one on a wildcard is exactly the case this command exists to catch. The
+    # HTTP proxy is checked too — unauthenticated, it is as open a proxy as the SOCKS.
+    check_port() {
+      local port="$1" what="$2" required="$3" l a found=0
+      while IFS= read -r l; do
+        [ -n "$l" ] || continue
+        found=1
+        echo "listener  : $l   ($what)"
+        a="${l%:*}"; a="${a#[}"; a="${a%]}"; a="${a%%%*}"
+        case "$a" in
+          0.0.0.0|'*'|::|'')
+            echo "  !! WILDCARD BIND — this is an OPEN ${what} PROXY, reachable from the"
+            echo "     internet by anyone who scans port ${port}. Re-run the installer"
+            echo "     with --bind-loopback, or fix BIND in /etc/default/@P@."
+            rc=1 ;;
+          127.*|::1)
+            echo "            ok — loopback, reachable only from this host" ;;
+          10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|169.254.*|f[cd]*|fe[89ab]*)
+            echo "            ok — private address, not routable from the internet;"
+            echo "            anything on that network (containers on the bridge) reaches it" ;;
+          *)
+            echo "  !! PUBLIC ADDRESS $a — reachable from the internet unless a firewall"
+            echo "     stops it. If that is intended, the access control is yours; otherwise"
+            echo "     re-run the installer with --bind-loopback."
+            rc=1 ;;
+        esac
+      done <<EOF
+$(ss -tlnH 2>/dev/null | awk -v p=":${port}\$" '$4 ~ p {print $4}')
+EOF
+      if [ "$found" = 0 ]; then
+        if [ "$required" = 1 ]; then
+          echo "listener  : MISSING — nothing listens on ${port} ($what)"; rc=1
+        else
+          echo "listener  : nothing listens on ${port} ($what)"
+        fi
+      fi
+    }
+    echo "configured: ${BIND}:${SOCKS_PORT}"
+    check_port "$SOCKS_PORT" SOCKS5 1
+    [ "$PUBLISH_HTTP" = 1 ] && check_port "$HTTP_PORT" HTTP 0
+    # The packet path is a second way in to the same tunnel. It is not required — the
+    # SOCKS5 alone carries traffic — but a device that is gone means an outbound that
+    # dials an address nothing answers on.
+    if ip link show "$TUN_DEV" >/dev/null 2>&1; then
+      echo "packet    : ${TUN_DEV} ${TUN_ADDR} up, rule pref ${TUN_TABLE:-?}"
+    else
+      echo "packet    : ${TUN_DEV} MISSING — the packet path is down; the SOCKS5 still works"
+    fi
+    ip="$(curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || true)"
+    if [ -n "$ip" ]; then echo "socks     : works, exit $ip"; else echo "socks     : NOT WORKING"; rc=1; fi
+    echo
+    echo "Now confirm it from ANOTHER machine — this one cannot answer the question:"
+    echo
+    echo "    curl --max-time 20 --socks5-hostname <this-host>:${SOCKS_PORT} https://api.ipify.org"
+    echo
+    echo "It must fail. Do not judge this with 'nc -z' or any TCP-connect probe:"
+    echo "some providers tarpit every port and complete the TCP handshake for ports"
+    echo "nothing listens on, so nc reports 'open' for a port that is closed — and"
+    echo "would report the same for a port that is genuinely exposed. Only a real"
+    echo "SOCKS handshake tells the two apart."
+    exit $rc ;;
+  routing)
+    country_exit=0; failover=""; inbound_tag=""
+    set -- "${@:2}"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --country-exit) country_exit=1; shift ;;
+        --failover)
+          failover="${2:-}"
+          case "$failover" in
+            [1-9]|[1-9][0-9]) ;;
+            *) echo "routing: --failover takes an instance number 1-99" >&2; exit 1 ;;
+          esac
+          shift 2 ;;
+        --inbound)
+          inbound_tag="${2:-}"
+          printf '%s\n' "$inbound_tag" | grep -qxE '[A-Za-z0-9._-]+' \
+            || { echo "routing: --inbound must be a valid tag ([A-Za-z0-9._-]+)" >&2; exit 1; }
+          shift 2 ;;
+        *) echo "routing: unknown option $1" >&2; exit 1 ;;
+      esac
+    done
+    if [ "$country_exit" = 1 ]; then
+      cc="${EGRESS_REGION:-EXIT}"
+      [ -n "$inbound_tag" ] || inbound_tag="VLESS-XHTTP-PS-${cc}"
+      if [ -n "$failover" ]; then
+        cur_inst="${TUN_ADDR#10.9.}"; cur_inst="${cur_inst%.2}"
+        [ "$failover" != "$cur_inst" ] || { echo "routing: --failover $failover cannot match this instance ($cur_inst)" >&2; exit 1; }
+        if [ "$failover" = 1 ]; then sb_tag="psiphon-tun"; else sb_tag="psiphon-tun-$failover"; fi
+        sb_addr="10.9.$failover.2"
+        bal_tag="BAL_PS_${cc}"
+        cat <<JSON
+{
+  "outbounds": [
+    {
+      "tag": "$TUN_TAG",
+      "protocol": "freedom",
+      "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } }
+    },
+    {
+      "tag": "$sb_tag",
+      "protocol": "freedom",
+      "sendThrough": "$sb_addr",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } }
+    }
+  ],
+  "burstObservatory": {
+    "subjectSelector": ["$TUN_TAG", "$sb_tag"],
+    "pingConfig": {
+      "destination": "https://www.gstatic.com/generate_204",
+      "interval": "15s",
+      "sampling": 3,
+      "timeout": "5s",
+      "httpMethod": "GET"
+    }
+  },
+  "routing": {
+    "balancers": [
+      {
+        "tag": "$bal_tag",
+        "selector": ["$TUN_TAG"],
+        "fallbackTag": "$sb_tag",
+        "strategy": {
+          "type": "leastLoad",
+          "settings": { "expected": 1, "maxRTT": "3s", "tolerance": 0.3 }
+        }
+      }
+    ],
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["$inbound_tag"],
+        "balancerTag": "$bal_tag"
+      }
+    ]
+  }
+}
+JSON
+      else
+        cat <<JSON
+{
+  "outbounds": [
+    {
+      "tag": "$TUN_TAG",
+      "protocol": "freedom",
+      "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["$inbound_tag"],
+        "outboundTag": "$TUN_TAG"
+      }
+    ]
+  }
+}
+JSON
+      fi
+      exit 0
+    fi
+    cat <<R
+Paste into the panel's config profile (Remnawave: Config Profiles -> your profile).
+
+OUTBOUND — the SOCKS5 (TCP only), alongside the existing DIRECT / BLOCK:
+
+    { "tag": "$OUT_TAG", "protocol": "socks",
+      "settings": { "address": "$BIND", "port": $SOCKS_PORT } }
+
+OUTBOUND — the packet path. It carries UDP and holds a connection open while it is
+idle; the SOCKS5 does neither (Psiphon's server cuts an idle SOCKS connection after
+30 s). It needs xray in the host's network namespace — the tun address exists only
+there:
+
+    { "tag": "$TUN_TAG", "protocol": "freedom", "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } } }
+
+Both leave from the same exit address.
+
+RULES — order matters, first match wins. WITH the packet path, UDP goes through it
+and needs no blocking:
+
+    { "type": "field", "protocol": ["bittorrent"], "outboundTag": "BLOCK" },
+    { "type": "field", "network": "udp", "port": "53", "outboundTag": "DIRECT" },
+    { "type": "field", "network": "udp", "outboundTag": "$TUN_TAG" },
+    { "type": "field", "network": "tcp", "outboundTag": "$OUT_TAG" }
+
+WITHOUT it — SOCKS only — the two UDP lines are not optional. That SOCKS is TCP-only:
+psiphon answers UDP ASSOCIATE with REP=7 COMMAND NOT SUPPORTED. Send UDP at it and DNS
+dies with everything else; leave UDP DIRECT and QUIC/HTTP3 keeps succeeding outside the
+tunnel, so a large share of traffic ignores it. Blocking UDP makes clients fall back to
+TCP, which is the path that works. DNS is the one exception and goes DIRECT:
+
+    { "type": "field", "protocol": ["bittorrent"], "outboundTag": "BLOCK" },
+    { "type": "field", "network": "udp", "port": "53", "outboundTag": "DIRECT" },
+    { "type": "field", "network": "udp", "outboundTag": "BLOCK" },
+    { "type": "field", "network": "tcp", "outboundTag": "$OUT_TAG" }
+
+To tunnel only some destinations, keep the first two rules and scope the rest to one
+list — the UDP rule included, or QUIC to those names keeps leaving outside the tunnel:
+
+    { "type": "field", "network": "udp", "outboundTag": "$TUN_TAG",
+      "domain": ["geosite:google-gemini"] },
+    { "type": "field", "network": "tcp", "outboundTag": "$OUT_TAG",
+      "domain": ["geosite:google-gemini"] }
+
+Prefer the geosite category to a hand-written list of names. A service is more hosts
+than its front page: Gemini's chat goes to geminiweb-pa.clients6.google.com, the
+Android app to robinfrontend-pa / proactivebackend-pa / geller-pa.googleapis.com, and a
+list naming gemini.google.com alone tunnels the page while the conversation leaves
+directly from the node — two addresses for one session. Domain rules need sniffing on
+the inbound (destOverride http, tls, quic).
+
+Whatever you tunnel, list its front page in PROBE_URLS (--probe-urls) so the watchdog
+notices when that service, rather than the tunnel, refuses the exit.
+
+Nothing here is applied for you: the panel owns the node's xray config, and a config
+written on the node is overwritten on the next sync.
+R
+    ;;
+  uninstall)
+    systemctl disable --now @P@-watchdog.timer @P@-watchdog.service \
+                            @P@.service >/dev/null 2>&1
+    docker rm -f "$NAME" >/dev/null 2>&1
+    # The packet path: its rule, its table, its device.
+    [ -n "$TUN_TABLE" ] && { ip rule del pref "$TUN_TABLE" 2>/dev/null; ip route flush table "$TUN_TABLE" 2>/dev/null; }
+    ip link show "$TUN_DEV" >/dev/null 2>&1 && ip tuntap del dev "$TUN_DEV" mode tun 2>/dev/null
+    rm -f /etc/systemd/system/@P@.service \
+          /etc/systemd/system/@P@-watchdog.service \
+          /etc/systemd/system/@P@-watchdog.timer
+    systemctl daemon-reload
+    systemctl reset-failed @P@.service @P@-watchdog.service >/dev/null 2>&1
+    # Docker refuses while anything else references the image, which is fine. Both the
+    # digest and the tag are ours to drop: a reinstall pulls them again.
+    rm_image "$IMAGE" || docker image rm "$IMAGE" >/dev/null 2>&1
+    [ -n "${METRICS_DIR:-}" ] && rm -f "$METRICS_DIR/@P@.prom"
+    rm -f /etc/logrotate.d/@P@
+    rm -f /usr/local/sbin/@P@-run /usr/local/sbin/@P@-watchdog \
+          /usr/local/sbin/@P@-prestart \
+          /usr/local/sbin/@P@-advance-region /usr/local/sbin/@P@-gemini-check \
+          /usr/local/sbin/@P@-youtube-check \
+          /etc/default/@P@ /var/lib/@P@-watchdog.state /var/lib/@P@-watchdog.seen \
+          /var/log/@P@-watchdog.log /tmp/@P@.speed
+    rm -rf /opt/@P@
+    # Safe while running: bash holds the inode open.
+    rm -f /usr/local/sbin/@P@
+    # "Removed" is claimed only after looking at the disk.
+    left=""
+    for p in /usr/local/sbin/@P@ /usr/local/sbin/@P@-run \
+             /usr/local/sbin/@P@-prestart \
+             /usr/local/sbin/@P@-watchdog /usr/local/sbin/@P@-gemini-check \
+             /usr/local/sbin/@P@-youtube-check \
+             /usr/local/sbin/@P@-advance-region /etc/default/@P@ \
+             /etc/systemd/system/@P@.service \
+             /etc/systemd/system/@P@-watchdog.service \
+             /etc/systemd/system/@P@-watchdog.timer \
+             /var/lib/@P@-watchdog.state /var/lib/@P@-watchdog.seen \
+             /var/log/@P@-watchdog.log /etc/logrotate.d/@P@ /opt/@P@ ; do
+      [ -e "$p" ] && left="$left $p"
+    done
+    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME" && left="$left container:$NAME"
+    ip link show "$TUN_DEV" >/dev/null 2>&1 && left="$left device:$TUN_DEV"
+    [ -n "$TUN_TABLE" ] && ip rule show pref "$TUN_TABLE" 2>/dev/null | grep -q . && left="$left rule:$TUN_TABLE"
+    docker image inspect "$IMAGE" >/dev/null 2>&1 \
+      && echo "note: image $IMAGE kept, something else on this host references it"
+    [ -n "$left" ] && { echo "removed, but these remain:$left" >&2; exit 1; }
+    echo "removed: units, container, image, packet path, config, state, log — and this CLI itself" ;;
+  gemini)
+    # --direct asks from the host's own address instead of the exit: it tells a burned
+    # exit apart from a refusal that follows the whole host. The check takes the flag
+    # itself; its exit status is a verdict, not a failure, so it is passed through.
+    /usr/local/sbin/@P@-gemini-check "${2:-}" ; exit $? ;;
   update-image)
     # The image is pinned by digest, which is what keeps it from changing under you —
     # and also what keeps it from ever picking up a fix. This moves the pin on, in the
@@ -2242,8 +2197,6 @@ case "${1:-status}" in
       cur="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" 2>/dev/null | head -1)"
       cur="${cur#*@}"
     fi
-    # What is pulled is what gets recorded: a pinned digest as such, otherwise the tag
-    # the new pin will follow — never a bare repo, which docker reads as :latest.
     if [ -n "$(img_digest "$ref")" ]; then pull="$(img_canon "$ref")"; else pull="$repo:$tag"; fi
     echo "pulling   : $pull"
     docker pull -q "$pull" >/dev/null || { echo "update-image: pull failed" >&2; exit 1; }
@@ -2259,7 +2212,7 @@ case "${1:-status}" in
     if [ "$d" = "$cur" ]; then
       # Same build; only the followed tag may have changed, which needs no restart.
       if [ "$check" = 0 ] && [ "$new" != "$IMAGE" ]; then
-        sed -i "s|^IMAGE=.*|IMAGE=$new|" /etc/default/vps-psiphon
+        sed -i "s|^IMAGE=.*|IMAGE=$new|" /etc/default/@P@
         [ "$(img_repo "$IMAGE"):$(img_tag "$IMAGE")" = "$repo:$tag" ] \
           || echo "following : $repo:$tag from now on"
       fi
@@ -2268,13 +2221,13 @@ case "${1:-status}" in
     echo "available : $new"
     [ "$check" = 1 ] && exit 0
     old="$IMAGE"
-    sed -i "s|^IMAGE=.*|IMAGE=$new|" /etc/default/vps-psiphon
+    sed -i "s|^IMAGE=.*|IMAGE=$new|" /etc/default/@P@
     IMAGE="$new"
     [ "$(img_repo "$old"):$(img_tag "$old")" = "$repo:$tag" ] || echo "following : $repo:$tag from now on"
     echo "switching — the tunnel restarts, live connections drop"
-    systemctl restart vps-psiphon.service; sleep 45
-    # The old image is the rollback: it is removed only once the new build has carried
-    # a request. Otherwise the pin goes back and the old build runs again, so a broken
+    systemctl restart @P@.service; sleep 45
+    # The old image is the rollback: it is removed only once the new build has carried a
+    # request. Otherwise the pin goes back and the old build runs again, so a broken
     # release costs one restart instead of a dead tunnel and a re-pull by digest.
     ok=0
     for _ in 1 2 3; do
@@ -2284,185 +2237,30 @@ case "${1:-status}" in
     done
     if [ "$ok" = 0 ]; then
       echo "update-image: the new build carries no traffic — rolling back to $old" >&2
-      sed -i "s|^IMAGE=.*|IMAGE=$old|" /etc/default/vps-psiphon
+      sed -i "s|^IMAGE=.*|IMAGE=$old|" /etc/default/@P@
       IMAGE="$old"
-      systemctl restart vps-psiphon.service; sleep 45
+      systemctl restart @P@.service; sleep 45
       status; exit 1
     fi
     # Only a pinned reference is removed: an unpinned tag may by now name the image
     # just switched to.
     [ -n "$(img_digest "$old")" ] && rm_image "$old" && echo "removed   : $(img_canon "$old")"
     status ;;
-  routing)
-    cat <<R
-Paste into the panel's config profile (Remnawave: Config Profiles -> your profile).
-
-OUTBOUND — alongside the existing DIRECT / BLOCK:
-
-    { "tag": "psiphon-out", "protocol": "socks",
-      "settings": { "address": "$BIND", "port": $SOCKS_PORT } }
-
-RULES — order matters, first match wins:
-
-    { "type": "field", "protocol": ["bittorrent"], "outboundTag": "BLOCK" },
-    { "type": "field", "network": "udp", "port": "53", "outboundTag": "DIRECT" },
-    { "type": "field", "network": "udp", "outboundTag": "BLOCK" },
-    { "type": "field", "network": "tcp", "outboundTag": "psiphon-out" }
-
-The two UDP lines are not optional. This SOCKS is TCP-only — psiphon answers UDP
-ASSOCIATE with REP=7 COMMAND NOT SUPPORTED. Send UDP at it and DNS dies with
-everything else; leave UDP DIRECT and QUIC/HTTP3 keeps succeeding outside the
-tunnel, so half the traffic ignores it. Blocking UDP makes clients fall back to
-TCP, which is the path that works. DNS is the one exception and goes DIRECT.
-
-To tunnel only some destinations, keep the first two rules and replace the last
-two with a pair scoped to the same list — the UDP block included, or QUIC to those
-names keeps leaving outside the tunnel — and leave the rest direct:
-
-    { "type": "field", "network": "udp", "outboundTag": "BLOCK",
-      "domain": ["geosite:google-gemini"] },
-    { "type": "field", "network": "tcp", "outboundTag": "psiphon-out",
-      "domain": ["geosite:google-gemini"] }
-
-Prefer the geosite category to a hand-written list of names. A service is more
-hosts than its front page: Gemini's chat goes to geminiweb-pa.clients6.google.com,
-the Android app to robinfrontend-pa / proactivebackend-pa / geller-pa
-.googleapis.com, and a list naming gemini.google.com alone tunnels the page while
-the conversation leaves directly from the node — two addresses for one session.
-Domain rules need sniffing on the inbound (destOverride http, tls, quic).
-
-Whatever you tunnel, list its front page in PROBE_URLS (--probe-urls) so the
-watchdog notices when that service, rather than the tunnel, refuses the exit.
-
-Nothing here is applied for you: the panel owns the node's xray config, and a
-config written on the node is overwritten on the next sync.
-R
-    ;;
-  verify)
-    rc=0
-    # Every listener on the port is judged, not the first one ss happens to print: a
-    # second one on a wildcard is exactly the case this command exists to catch. The
-    # HTTP proxy is checked too — unauthenticated, it is as open a proxy as the SOCKS.
-    check_port() {
-      local port="$1" what="$2" required="$3" l a found=0
-      while IFS= read -r l; do
-        [ -n "$l" ] || continue
-        found=1
-        echo "listener  : $l   ($what)"
-        a="${l%:*}"; a="${a#[}"; a="${a%]}"; a="${a%%%*}"
-        case "$a" in
-          0.0.0.0|'*'|::|'')
-            echo "  !! WILDCARD BIND — this is an OPEN ${what} PROXY, reachable from the"
-            echo "     internet by anyone who scans port ${port}. Re-run the installer"
-            echo "     with --bind-loopback, or fix BIND in /etc/default/vps-psiphon."
-            rc=1 ;;
-          127.*|::1)
-            echo "            ok — loopback, reachable only from this host" ;;
-          10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|169.254.*|f[cd]*|fe[89ab]*)
-            echo "            ok — private address, not routable from the internet;"
-            echo "            anything on that network (containers on the bridge) reaches it" ;;
-          *)
-            echo "  !! PUBLIC ADDRESS $a — reachable from the internet unless a firewall"
-            echo "     stops it. If that is intended, the access control is yours; otherwise"
-            echo "     re-run the installer without --bind."
-            rc=1 ;;
-        esac
-      done <<EOF
-$(ss -tlnH 2>/dev/null | awk -v p=":${port}\$" '$4 ~ p {print $4}')
-EOF
-      if [ "$found" = 0 ]; then
-        if [ "$required" = 1 ]; then
-          echo "listener  : MISSING — nothing listens on ${port} ($what)"; rc=1
-        else
-          echo "listener  : nothing listens on ${port} ($what)"
-        fi
-      fi
-    }
-    echo "configured: ${BIND}:${SOCKS_PORT}"
-    check_port "$SOCKS_PORT" SOCKS5 1
-    [ "$PUBLISH_HTTP" = 1 ] && check_port "$HTTP_PORT" HTTP 0
-    ip="$(curl -s --max-time 20 "${S[@]}" https://api.ipify.org 2>/dev/null || true)"
-    if [ -n "$ip" ]; then echo "socks     : works, exit $ip"; else echo "socks     : NOT WORKING"; rc=1; fi
-    echo
-    echo "Now confirm it from ANOTHER machine — this one cannot answer the question:"
-    echo
-    echo "    curl --max-time 20 --socks5-hostname <this-host>:${SOCKS_PORT} https://api.ipify.org"
-    echo
-    echo "It must fail. Do not judge this with 'nc -z' or any TCP-connect probe:"
-    echo "some providers tarpit every port and complete the TCP handshake for ports"
-    echo "nothing listens on, so nc reports 'open' for a port that is closed — and"
-    echo "would report the same for a port that is genuinely exposed. Only a real"
-    echo "SOCKS handshake tells the two apart."
-    exit $rc ;;
-  watchdog) tail -n "${2:-30}" /var/log/vps-psiphon-watchdog.log ;;
-  uninstall)
-    # Held to the end so a running check or rotation finishes first, instead of
-    # restarting a unit this is removing. The lock file itself stays: unlinking it
-    # would let the next command lock a fresh file while an old holder still runs.
-    # It lives in /run and is gone at the next boot.
-    take_lock
-    systemctl disable --now vps-psiphon-watchdog.timer vps-psiphon-watchdog.service \
-                            vps-psiphon.service >/dev/null 2>&1
-    docker rm -f "$NAME" >/dev/null 2>&1
-    rm -f /etc/systemd/system/vps-psiphon.service \
-          /etc/systemd/system/vps-psiphon-watchdog.service \
-          /etc/systemd/system/vps-psiphon-watchdog.timer
-    systemctl daemon-reload
-    systemctl reset-failed vps-psiphon.service vps-psiphon-watchdog.service >/dev/null 2>&1
-    # Ours to drop: the installer pulled it and a reinstall pulls it again. Docker
-    # refuses while anything else references it, which is fine.
-    rm_image "$IMAGE"
-    rm -f /usr/local/sbin/vps-psiphon-run /usr/local/sbin/vps-psiphon-watchdog \
-          /usr/local/sbin/vps-psiphon-advance-region /usr/local/sbin/vps-psiphon-gemini-check \
-          /var/lib/vps-psiphon-watchdog.seen /var/lib/vps-psiphon-run.state \
-          /etc/default/vps-psiphon /var/lib/vps-psiphon-watchdog.state \
-          /var/log/vps-psiphon-watchdog.log /tmp/vpspsi.speed \
-          /etc/logrotate.d/vps-psiphon
-    [ -n "${METRICS_DIR:-}" ] && rm -f "$METRICS_DIR/vps-psiphon.prom"
-    rm -rf /opt/vps-psiphon
-    # Safe to unlink while running: bash holds the inode open, so the rest of this
-    # branch keeps executing after the name is gone.
-    rm -f /usr/local/sbin/vps-psiphon
-    # Claiming "removed" is worth nothing unmeasured — look at the disk and say so.
-    left=""
-    for p in /usr/local/sbin/vps-psiphon /usr/local/sbin/vps-psiphon-run \
-             /usr/local/sbin/vps-psiphon-watchdog \
-             /usr/local/sbin/vps-psiphon-advance-region /usr/local/sbin/vps-psiphon-gemini-check \
-             /var/lib/vps-psiphon-watchdog.seen /var/lib/vps-psiphon-run.state /etc/default/vps-psiphon \
-             /etc/systemd/system/vps-psiphon.service \
-             /etc/systemd/system/vps-psiphon-watchdog.service \
-             /etc/systemd/system/vps-psiphon-watchdog.timer \
-             /var/lib/vps-psiphon-watchdog.state \
-             /var/log/vps-psiphon-watchdog.log /etc/logrotate.d/vps-psiphon \
-             /opt/vps-psiphon ${METRICS_DIR:+"$METRICS_DIR/vps-psiphon.prom"} ; do
-      [ -e "$p" ] && left="$left $p"
-    done
-    docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$NAME" && left="$left container:$NAME"
-    docker image inspect "$(img_canon "$IMAGE")" >/dev/null 2>&1 \
-      && echo "note: image $(img_canon "$IMAGE") kept, something else on this host references it"
-    [ -n "$left" ] && { echo "removed, but these remain:$left" >&2; exit 1; }
-    echo "removed: units, container, image, config, state, log — and this CLI itself" ;;
-  *) echo "usage: vps-psiphon {status|verify|routing|rotate|region <CC|auto>|pool '<CC CC …>'|accept '<CC CC …>|any'|update-image [--check] [REF]|gemini [--direct]|notify-test|speed|logs [n]|watchdog [n]|uninstall}" ;;
+  *) echo "usage: @P@ {status|verify|routing [--country-exit [--failover N] [--inbound TAG]]|rotate|region <CC>|pool '<CC CC …>'|update-image [--check] [REF]|speed|gemini [--direct]|notify-test|logs [n]|watchdog [n]|uninstall}" ;;
 esac
 CLI
-# IMAGE is validated to [A-Za-z0-9._/:@-], so it cannot break out of the | delimiter.
-sed -i "s|@@IMAGE@@|$IMAGE|" /usr/local/sbin/vps-psiphon
-put_shared_funcs /usr/local/sbin/vps-psiphon
-chmod 755 /usr/local/sbin/vps-psiphon
+chmod 755 "/usr/local/sbin/$P"
 
 # ---- units ------------------------------------------------------------------
-# Unquoted: the container name is baked in, so a NAME other than the default is
-# still the one ExecStop stops.
-cat > /etc/systemd/system/vps-psiphon.service <<U1
+put "/etc/systemd/system/$P.service" <<'U1'
 [Unit]
-Description=vps-psiphon egress tunnel (host-private SOCKS5 for xray)
+Description=@P@ egress tunnel (host-private SOCKS5 and packet path for xray)
 After=docker.service network-online.target
-Wants=network-online.target
 Requires=docker.service
 
 [Service]
-ExecStart=/usr/local/sbin/vps-psiphon-run
-ExecStop=/usr/bin/docker stop -t 10 $NAME
+ExecStart=/usr/local/sbin/@P@-run
+ExecStop=/usr/bin/docker stop -t 10 @P@
 Restart=always
 RestartSec=10
 TimeoutStartSec=0
@@ -2471,27 +2269,23 @@ TimeoutStartSec=0
 WantedBy=multi-user.target
 U1
 
-cat > /etc/systemd/system/vps-psiphon-watchdog.service <<'U2'
+put "/etc/systemd/system/$P-watchdog.service" <<'U2'
 [Unit]
-Description=vps-psiphon liveness and burned-exit watchdog
-After=vps-psiphon.service
+Description=@P@ liveness and burned-exit watchdog
+After=@P@.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/vps-psiphon-watchdog
-# A check is a few minutes at worst — the Gemini check alone may take 200 s, a rotation
-# another 80. A oneshot that hangs is never started again by its timer, so it is cut
-# off rather than left to end the watchdog quietly.
-TimeoutStartSec=15min
+ExecStart=/usr/local/sbin/@P@-watchdog
 U2
 
-cat > /etc/systemd/system/vps-psiphon-watchdog.timer <<'U3'
+put "/etc/systemd/system/$P-watchdog.timer" <<'U3'
 [Unit]
-Description=Run the vps-psiphon watchdog every 10 minutes
+Description=Run the @P@ watchdog every 5 minutes
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=10min
+OnUnitActiveSec=5min
 AccuracySec=30s
 
 [Install]
@@ -2499,58 +2293,73 @@ WantedBy=timers.target
 U3
 
 systemctl daemon-reload
-systemctl enable vps-psiphon.service >/dev/null 2>&1
-# restart, not "enable --now": on a reinstall the service is already active and
-# would keep running with the previous parameters.
-if [ "$REGION_CHANGED" = 1 ]; then
-  fresh_start || true   # on a CONF_DIR it would not empty it restarts, and says why
-else
-  systemctl restart vps-psiphon.service
-fi
-[ "$WATCHDOG" = 1 ] && systemctl enable --now vps-psiphon-watchdog.timer
+systemctl enable $P.service >/dev/null 2>&1
+# restart, not "enable --now": on a reinstall the service is already active and would
+# keep running with the previous parameters. The restart brings a fresh tunnel, and the
+# watchdog does not carry the old one's failures over to it.
+systemctl restart $P.service
+[ "$WATCHDOG" = 1 ] && systemctl enable --now $P-watchdog.timer
 
 # ------------------------------------------------------------------- verify --
 say "waiting for the tunnel"
-# Watch the unit, not just the log. Restart=always means a container that cannot start
-# loops rather than dying quietly, and this loop used to wait out all sixty iterations
-# against a container `--rm` had already deleted — no output, no error, then a
-# success-shaped exit 0. systemd reports an auto-restarting unit as "activating", so
-# anything but "active" here is the failure, caught in ~3 s.
+# Watch the unit, not just the log: with Restart=always a container that cannot start
+# loops as "activating", and waiting on the log alone ends in a silent exit 0.
 TUNNEL_UP=0
 for _ in $(seq 1 60); do
-  systemctl is-active --quiet vps-psiphon.service || break
+  systemctl is-active --quiet $P.service || break
   docker logs "$NAME" 2>&1 | grep -q '"noticeType":"Tunnels"' && { TUNNEL_UP=1; break; }
   sleep 2
 done
 
-if [ "$TUNNEL_UP" = 0 ] && ! systemctl is-active --quiet vps-psiphon.service; then
+if [ "$TUNNEL_UP" = 0 ] && ! systemctl is-active --quiet $P.service; then
   echo >&2
   printf '\033[1;31mERROR:\033[0m the tunnel never started.\n' >&2
-  journalctl -u vps-psiphon.service -n 40 --no-pager 2>/dev/null \
+  journalctl -u $P.service -n 40 --no-pager 2>/dev/null \
     | grep -iE 'error|failed|cannot|denied' | tail -5 | sed 's/^/    /' >&2
-  # Stop it rather than leave docker hammered every 10s while you read this.
-  systemctl stop vps-psiphon.service >/dev/null 2>&1 || true
+  # Stopped rather than left hammering docker every 10s while you read this.
+  systemctl stop $P.service >/dev/null 2>&1 || true
   echo >&2
   echo "    The service is stopped, not looping. Fix the cause and re-run this" >&2
-  echo "    installer, or 'vps-psiphon uninstall' to remove what was written." >&2
+  echo "    installer, or '$P uninstall' to remove what was written." >&2
   exit 1
 fi
 
 if [ "$TUNNEL_UP" = 0 ]; then
   say "no tunnel after 120s, but the service is alive — leaving it to keep trying"
-  say "watch it with:  vps-psiphon logs"
+  say "watch it with:  $P logs"
 fi
 sleep 3
+
+# Load-bearing: the proxies listen on BIND and nowhere else. On the host's network a
+# wildcard is an open proxy, so the service is stopped rather than left running.
+OPEN=""
+OURS="$(docker top "$NAME" -eo pid 2>/dev/null | tail -n +2 | tr -d ' ' || true)"
+PORTS="$SOCKS_PORT"; [ "$PUBLISH_HTTP" = 1 ] && PORTS="$PORTS $HTTP_PORT"
+for port in $PORTS; do
+  while read -r addr pid; do
+    [ -n "$pid" ] && printf '%s\n' "$OURS" | grep -qx "$pid" || continue
+    [ "$addr" = "$BIND:$port" ] || OPEN="$OPEN $addr"
+  done < <(ss -tlnpH "sport = :$port" 2>/dev/null \
+           | awk '{p = ""; if (match($0, /pid=[0-9]+/)) p = substr($0, RSTART + 4, RLENGTH - 4); print $4, p}')
+done
+if [ -n "$OPEN" ]; then
+  systemctl stop $P.service >/dev/null 2>&1 || true
+  die "the client listens on$OPEN — not only on $BIND. That is an open proxy, so the service
+       is stopped. Check ListenInterface in $CONF_DIR/psiphon.config."
+fi
+
 echo
-/usr/local/sbin/vps-psiphon status
+/usr/local/sbin/$P status
 echo
-say "xray outbound (the routing rules matter too — run: vps-psiphon routing):"
+say "xray outbounds — the SOCKS5 and the packet path, both through this tunnel:"
 cat <<OUT
-    { "tag": "psiphon-out", "protocol": "socks",
+    { "tag": "$OUT_TAG", "protocol": "socks",
       "settings": { "address": "$BIND", "port": $SOCKS_PORT } }
+    { "tag": "$TUN_TAG", "protocol": "freedom", "sendThrough": "$TUN_ADDR",
+      "streamSettings": { "sockopt": { "domainStrategy": "ForceIPv4" } } }
 OUT
 if [ "${BIND_CHANGED:-0}" = 1 ]; then
   printf '\033[1;33m    !! this run MOVED the address (%s -> %s), so the outbound above is\n' "$OLD_BIND" "$BIND"
   printf '       NOT what your panel has. Update it now, or the tunnel carries nothing.\033[0m\n'
 fi
-say "manage with:  vps-psiphon {status|verify|routing|rotate|region <CC>|pool '<CC CC …>'|accept '<CC CC …>'|update-image|gemini|notify-test|speed|logs|uninstall}"
+say "manage with:  $P {status|rotate|region <CC>|pool '<CC CC …>'|speed|logs|uninstall}"
