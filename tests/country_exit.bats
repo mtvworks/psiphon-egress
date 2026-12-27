@@ -34,3 +34,10 @@ load helpers
   [ "$status" -eq 0 ]
   [[ "$output" == *"--min-throughput 800"* ]]
 }
+
+@test "country setup requests only packet and omits the removed negative switches" {
+  run bash "$REPO/country_exit.sh" --region SG --primary 5 --standby 9 --no-impersonate --dry-run
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '--packet' <<<"$output")" -eq 2 ]
+  [[ "$output" != *impersonate* && "$output" != *--bind-loopback* && "$output" != *--no-http* ]]
+}

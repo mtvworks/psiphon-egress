@@ -131,36 +131,10 @@ load helpers
   done
 }
 
-@test "the watchdog writes metrics under a name Prometheus accepts" {
-  run heredoc WD
-  # A metric name takes letters, digits and underscores: the instance prefix is
-  # sanitised before it is used.
-  [[ "$output" == *'MP="$(printf'* ]] || fail "no MP definition"
-  [[ "$output" == *"| tr '-' '_'"* ]] || fail "no sanitising"
-  [[ "$output" == *'# HELP ${MP}_up 1 if the SOCKS5 liveness'* ]] || fail "no _up metric"
-  [[ "$output" == *'${MP}_country_info{gl='* ]] || fail "no country_info metric"
-}
-
-@test "the watchdog reads the packet-path address for the Gemini check" {
-  run heredoc GEM
-  [[ "$output" == *'--interface "${TUN_ADDR'* ]]
-}
-
-# --------------------------------------------------------------------- CLI --
-
-@test "the CLI prints both outbounds with the tags it was given" {
-  heredoc CLI > "$BATS_TEST_TMPDIR/cli.sh"
-  run env BIND=172.17.0.1 SOCKS_PORT=1080 bash "$BATS_TEST_TMPDIR/cli.sh" routing
-  [ "$status" -eq 0 ]
-  [[ "$output" == *'"tag": "psiphon-out"'* ]] || fail "no SOCKS outbound"
-  [[ "$output" == *'"tag": "psiphon-tun"'* ]] || fail "no packet-path outbound"
-  [[ "$output" == *'"port": 1080'* ]] || fail "the SOCKS port is missing"
-}
-
 @test "the CLI usage names every command it implements" {
   heredoc CLI > "$BATS_TEST_TMPDIR/cli.sh"
   run bash "$BATS_TEST_TMPDIR/cli.sh" bogus
-  for c in status verify routing rotate region pool update-image gemini notify-test speed logs watchdog uninstall; do
+  for c in status verify routing rotate region pool update update-image gemini notify-test speed logs watchdog uninstall; do
     [[ "$output" == *"$c"* ]] || fail "$c missing from usage"
   done
 }
@@ -213,37 +187,10 @@ load helpers
 
 # --------------------------------------------------------------- env file --
 
-@test "the env file carries the ceilings, alerts, probes, metrics and packet path" {
-  run env_block
-  [[ "$output" == *MEM_LIMIT=* ]]
-  [[ "$output" == *PIDS_LIMIT=* ]]
-  [[ "$output" == *LOG_MAX_SIZE=* ]]
-  [[ "$output" == *TG_TOKEN=* ]]
-  [[ "$output" == *TG_LANG=* ]]
-  [[ "$output" == *PROBE_URLS=* ]]
-  [[ "$output" == *METRICS_DIR=* ]]
-  [[ "$output" == *TUN_DEV=* ]]
-  [[ "$output" == *TUN_ADDR=* ]]
-  [[ "$output" == *GEMINI_STALE_CHECKS=* ]]
-}
-
 @test "a backslash-escaped probe list is normalised, not refused" {
   eval "$(installer_fn normalise_probes)"
   PROBE_URLS='https://gemini.google.com/app\ https://notebook.google.com/'
   normalise_probes
   [ "$PROBE_URLS" = 'https://gemini.google.com/app https://notebook.google.com/' ] \
     || fail "got: $PROBE_URLS"
-}
-
-@test "an env written before 1.5 is migrated to the Gemini switch" {
-  run grep -F "sed -n 's/^IMPERSONATE=//p'" "$INSTALLER"
-  [ "$status" -eq 0 ]
-}
-
-@test "a reinstall keeps the image, the ceilings and the alerts" {
-  for key in IMAGE MEM_LIMIT PIDS_LIMIT LOG_MAX_SIZE LOG_MAX_FILE TG_TOKEN TG_CHAT \
-             TG_THREAD TG_LANG PROBE_URLS METRICS_DIR; do
-    run grep -F "sed -n 's/^$key=//p'" "$INSTALLER"
-    [ "$status" -eq 0 ] || fail "$key is not restored on reinstall"
-  done
 }

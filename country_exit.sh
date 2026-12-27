@@ -108,8 +108,7 @@ build_args() {
   CMD_ARGS=(
     --instance "$inst"
     --region "$REGION"
-    --no-http
-    --bind-loopback
+    --packet
     --memory "$MEM_LIMIT"
     --bulk-test-mb "$BULK_TEST_MB"
     --min-throughput "$MIN_THROUGHPUT"
@@ -118,8 +117,6 @@ build_args() {
   )
   if [ "$IMPERSONATE" = 1 ]; then
     CMD_ARGS+=(--impersonate-youtube --impersonate-gemini)
-  else
-    CMD_ARGS+=(--no-impersonate-youtube --no-impersonate-gemini)
   fi
   [ -n "$TG_CHAT" ]   && CMD_ARGS+=(--tg-chat "$TG_CHAT")
   [ -n "$TG_THREAD" ] && CMD_ARGS+=(--tg-thread "$TG_THREAD")
@@ -151,15 +148,15 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 if [ -n "$STANDBY" ]; then
-  p_ip="$(curl -sS --max-time 15 --interface "10.9.$PRIMARY.2" https://api.ipify.org 2>/dev/null || true)"
-  s_ip="$(curl -sS --max-time 15 --interface "10.9.$STANDBY.2" https://api.ipify.org 2>/dev/null || true)"
+  p_ip="$(curl -sS --max-time 15 --proxy '' -4 --interface "10.9.$PRIMARY.2" https://api.ipify.org 2>/dev/null || true)"
+  s_ip="$(curl -sS --max-time 15 --proxy '' -4 --interface "10.9.$STANDBY.2" https://api.ipify.org 2>/dev/null || true)"
   s_cli="$(cli_for "$STANDBY")"
   for attempt in 1 2; do
     if [ -n "$p_ip" ] && [ "$p_ip" = "$s_ip" ]; then
       printf '==> primary (%s) and standby (%s) share exit %s — rotating standby (attempt %s)\n' \
         "$PRIMARY" "$STANDBY" "$p_ip" "$attempt"
       "$s_cli" rotate >/dev/null
-      s_ip="$(curl -sS --max-time 15 --interface "10.9.$STANDBY.2" https://api.ipify.org 2>/dev/null || true)"
+      s_ip="$(curl -sS --max-time 15 --proxy '' -4 --interface "10.9.$STANDBY.2" https://api.ipify.org 2>/dev/null || true)"
     fi
   done
 fi
