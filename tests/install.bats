@@ -955,3 +955,19 @@ STUB
   run bash "$SCRIPT" --update
   [ "$status" -eq 0 ]; grep -Fxq sample "$dir/vps-psiphon.prom"
 }
+
+@test "a permissive umask cannot create a writable instance parent or bypass an existing one" {
+  parent="$ROOT/opt/vps-psiphon"
+  rmdir "$parent/config" "$parent"
+  umask 0002
+  run bash "$SCRIPT" --packet
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ -z "$(find "$parent" -maxdepth 0 \( -perm -0020 -o -perm -0002 \) -print)" ]
+  run bash "$CLI" status
+  [ "$status" -eq 0 ]
+  chmod g+w "$parent"
+  : > "$CALLS"
+  run bash "$SCRIPT" --update
+  [ "$status" -ne 0 ]; [[ "$output" == *'unsafe instance directory'* ]]
+  refute_grep -q '^systemctl restart' "$CALLS"
+}

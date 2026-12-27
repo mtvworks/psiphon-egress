@@ -8,6 +8,7 @@
 # CI runs it on ubuntu-latest; nothing outside a scratch directory and /etc,
 # /usr/local/sbin, /opt and /var is touched, and the runner is disposable.
 set -euo pipefail
+umask go-w
 cd "$(dirname "$0")/.."
 
 [ "$(id -u)" = 0 ] || { echo "smoke.sh must run as root (use sudo)" >&2; exit 1; }
@@ -133,7 +134,11 @@ echo "== a first install"
 bash psiphon_install.sh --packet --device-region DE --region DE \
   --tg-token 123:abc --tg-chat 42 --tg-lang ru --tg-alerts failures --min-throughput 500 --memory 256m --pids-limit 128 \
   --probe-urls 'https://gemini.google.com/app' --metrics-dir "$WORK/metrics" \
-  > "$WORK/install.log" 2>&1 || { cat "$WORK/install.log"; fail "the installer exited non-zero"; }
+  > "$WORK/install.log" 2>&1 || {
+    cat "$WORK/install.log"
+    stat -c '%a %U:%G %n' /opt "/opt/$P" 2>/dev/null || true
+    fail "the installer exited non-zero"
+  }
 ok "installer exited 0"
 
 [ -r "$ENVF" ] || fail "no env file"
@@ -259,11 +264,12 @@ grep -qi 'curl-impersonate' "$WORK/nobuild.log" || fail "no word about the missi
 ok "impersonation without its build is refused, not silently degraded"
 
 echo "== a reinstall, over the same env once the build is there"
-mkdir -p /opt/$P/curl-impersonate
+mkdir -m 0755 /opt/$P/curl-impersonate
 printf '#!/bin/sh\nexit 0\n' > /opt/$P/curl-impersonate/curl-impersonate
 printf '#!/bin/sh\nexit 0\n' > /opt/$P/curl-impersonate/curl_chrome120
 printf 'v2.3.2\n' > /opt/$P/curl-impersonate/VERSION
-chmod +x /opt/$P/curl-impersonate/curl-impersonate /opt/$P/curl-impersonate/curl_chrome120
+chmod 0755 /opt/$P/curl-impersonate/curl-impersonate /opt/$P/curl-impersonate/curl_chrome120
+chmod 0644 /opt/$P/curl-impersonate/VERSION
 bash psiphon_install.sh --update --packet > "$WORK/reinstall.log" 2>&1 \
   || { cat "$WORK/reinstall.log"; fail "the reinstall exited non-zero"; }
 grep -q '^IMPERSONATE_GEMINI=1' "$ENVF" || fail "IMPERSONATE=1 was not migrated"

@@ -38,6 +38,8 @@
 # `vps-psiphon uninstall` removes all of those, the tun device and its rules, the
 # container, the image and itself.
 set -euo pipefail
+# Do not create group-writable units or helpers under a permissive caller.
+umask go-w
 
 VERSION=2.5
 # Digest-pinned by default. Upstream ships :latest, which re-resolves on every pull: the
@@ -1218,6 +1220,11 @@ docker pull -q "$pull_ref" >/dev/null
 docker image inspect -f '{{index .RepoDigests 0}}' "$pull_ref" 2>/dev/null \
   | sed 's/^/    deployed digest: /' || true
 
+# Default ACLs on /opt can override umask. Set the mode on creation, not
+# afterwards: never chmod an existing, possibly untrusted instance directory.
+[ -d "/opt/$P" ] || mkdir -m 0755 "/opt/$P"
+trusted_parent "/opt/$P" || die "unsafe instance directory /opt/$P"
+
 # --------------------------------------------------------- curl-impersonate --
 # With --impersonate-gemini the Gemini check sends its page request and its message with a
 # browser's TLS handshake; with --impersonate-youtube the YouTube check opens its pages so.
@@ -1225,7 +1232,7 @@ docker image inspect -f '{{index .RepoDigests 0}}' "$pull_ref" 2>/dev/null \
 # sha256 digest GitHub publishes for the asset. Both are read from github.com, not from
 # the API: the API's anonymous limit is 60 requests an hour per address, and an exit
 # shares its address with everything its users run, so others can spend it. Fetched
-# before anything is written, so a failure leaves the host as it was.
+# before replacing the previous configuration or service.
 CI_DIR="/opt/$P/curl-impersonate"
 CI_REPO=lexiforest/curl-impersonate
 # A known-good release, taken when the latest cannot be read, fetched, verified or run.
@@ -1263,7 +1270,7 @@ ci_fetch() {
      ! trusted_build "$tmp/x" || ! "$tmp/x/curl-impersonate" --version >/dev/null 2>&1; then
     rm -rf "$tmp"; echo "$asset holds no working curl-impersonate with a Chrome profile"; return 1
   fi
-  if ! printf '%s\n' "$tag" > "$tmp/x/VERSION" || ! mkdir -p "${CI_DIR%/*}" ||
+  if ! printf '%s\n' "$tag" > "$tmp/x/VERSION" ||
      ! rm -rf "${CI_DIR:?}.new" || ! mv -T "$tmp/x" "$CI_DIR.new" ||
      ! rm -rf "${CI_DIR:?}" || ! mv -T "$CI_DIR.new" "$CI_DIR"; then
     rm -rf "$tmp"; echo "could not install the verified build"; return 1
@@ -1317,7 +1324,6 @@ reuse_impersonate() {
   [ ! -e "$CI_DIR" ] || return 1
   for peer in /opt/vps-psiphon*/curl-impersonate; do
     [ "$peer" != "$CI_DIR" ] && trusted_build "$peer" || continue
-    mkdir -p "/opt/$P"
     if cp -al "$peer" "$CI_DIR" 2>/dev/null && trusted_build "$CI_DIR"; then
       echo "reused $(cat "$CI_DIR/VERSION" 2>/dev/null || echo build) via hardlink from $peer"
       return 0
@@ -1344,7 +1350,7 @@ if [ "$IMPERSONATE_YOUTUBE" = 1 ] || [ "$IMPERSONATE_GEMINI" = 1 ]; then
 fi
 
 # ------------------------------------------------------------------ install --
-mkdir -p "$CONF_DIR"
+[ -d "$CONF_DIR" ] || mkdir -m 0755 "$CONF_DIR"
 # A changed region also drops the client's cached servers, as `vps-psiphon region` does.
 OLD_REGION="__none__"
 [ -r "$ENVF" ] && OLD_REGION="$(sed -n 's/^EGRESS_REGION=//p' "$ENVF")"
