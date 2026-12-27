@@ -8,4 +8,8 @@ tag="${1:?usage: render.sh RUN|ADV|GEM|YTC|WD|CLI [prefix]}"
 p="${2:-vps-psiphon}"
 body="$(awk -v t="$tag" '$0 ~ "<<\x27"t"\x27$" {f=1; next} $0==t {f=0} f' "$installer")"
 [ -n "$body" ] || { echo "heredoc $tag not found in $installer" >&2; exit 1; }
-printf '%s\n' "$body" | sed "s/@P@/$p/g"
+n=1
+if [ "$p" != vps-psiphon ]; then n="${p#vps-psiphon-}"; fi
+# shellcheck source=/dev/null
+source <(sed -n '/^# BEGIN shared installer guards$/,/^# END shared installer guards$/p' "$installer")
+render_script "$p" "$n" <<<"$body"
